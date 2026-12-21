@@ -20,7 +20,10 @@ function openRunFromId(id,opts={}){
   showRunDetail(id);
 }
 function updateApprovalBadge(){
-  const n=approvalItems().length;
+  const stats=state.issueStats;
+  const scoped=stats&&typeof stats.requirements==='number'&&(stats.projectId||'')===(state.projectFilter||'');
+  const runStats=typeof currentRunStats==='function'?currentRunStats():null;
+  const n=scoped?Number(stats.pendingApprovals)||0:(runStats?Number(runStats.pendingApprovals)||0:approvalItems().length);
   const badge=$('#approvalNavBadge');
   if(!badge)return;
   badge.hidden=!n;

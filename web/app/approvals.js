@@ -706,6 +706,8 @@ function patchCachedRun(runId,patch){
   if(state.issueDetailData?.run?.id===runId)state.issueDetailData.run={...state.issueDetailData.run,...patch};
   const i=(state.data.runs||[]).findIndex(r=>r.id===runId);
   if(i>=0)state.data.runs[i]={...state.data.runs[i],...patch};
+  const pageIndex=(state.runListItems||[]).findIndex(r=>r.id===runId);
+  if(pageIndex>=0)state.runListItems[pageIndex]={...state.runListItems[pageIndex],...patch};
 }
 function paintRunControl(runId){
   const run=state.activeRun?.id===runId?state.activeRun:(state.data.runs||[]).find(r=>r.id===runId);

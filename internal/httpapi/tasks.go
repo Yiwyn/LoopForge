@@ -21,32 +21,44 @@ type tasksHandlers struct {
 
 func (h *tasksHandlers) tasks(c *gin.Context) {
 	h.syncTasks()
-	tasks := h.repo.Tasks()
+	projectID := strings.TrimSpace(c.Query("projectId"))
+	var tasks []domain.Task
+	if projectID != "" {
+		tasks = h.repo.TasksForProject(projectID)
+	} else {
+		tasks = h.repo.Tasks()
+	}
 	if allowedProjects, restricted := h.visibleProjectIDSet(c.Request); restricted {
 		user, authenticated := h.requestUser(c.Request, true)
 		issueProjects := map[string]string{}
-		for _, issue := range h.repo.Issues() {
+		var issues []domain.Issue
+		if projectID != "" {
+			issues = h.repo.ProjectIssues(projectID)
+		} else {
+			issues = h.repo.Issues()
+		}
+		for _, issue := range issues {
 			issueProjects[issue.ID] = issue.ProjectID
 		}
-		var runHeaders map[string]domain.Run
+		runHeaders := map[string]domain.Run{}
 		visible := make([]domain.Task, 0, len(tasks))
 		for _, task := range tasks {
-			projectID := issueProjects[task.IssueID]
-			if projectID != "" {
-				if !allowedProjects[projectID] {
+			taskProjectID := issueProjects[task.IssueID]
+			if taskProjectID != "" {
+				if !allowedProjects[taskProjectID] {
 					continue
 				}
 			} else if task.RunID != "" {
-				if runHeaders == nil {
-					runHeaders = map[string]domain.Run{}
-					if runs, err := h.repo.RunSummariesFor(domain.AnalyticsFilter{}, ""); err == nil {
-						for _, run := range runs {
-							runHeaders[run.ID] = run
-						}
-					}
-				}
 				run, ok := runHeaders[task.RunID]
-				if !ok || run.ID == "" {
+				if !ok {
+					loaded, err := h.repo.RunHeader(task.RunID)
+					if err != nil {
+						loaded = domain.Run{}
+					}
+					run = loaded
+					runHeaders[task.RunID] = run
+				}
+				if run.ID == "" {
 					continue
 				}
 				if rp := domain.RunProjectID(run, ""); rp != "" {

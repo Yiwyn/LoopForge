@@ -13,6 +13,9 @@ type issueDeletionView struct {
 	DeletionRequiresForce bool                     `json:"deletionRequiresForce,omitempty"`
 	DeletionBlock         *repo.IssueDeletionBlock `json:"deletionBlock,omitempty"`
 	ClosureAllowed        bool                     `json:"closureAllowed"`
+	// Summary is the compact, server-computed list row state used by the
+	// paginated requirement list; detail endpoints keep the full data.
+	Summary *issueListSummary `json:"summary,omitempty"`
 }
 
 func (h issuesHandlers) issueDeletionViews(issues []domain.Issue) ([]issueDeletionView, error) {

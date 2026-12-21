@@ -14,7 +14,8 @@ const state = {
   projectAdminDetailId:null, projectAdminTab:'basic', projectAdminQuery:'', projectAdminFilter:'', projectDraftFor:'', projectDraftBase:null, projectIdentCustom:false, projectIdentSeed:'', projectAdminErrors:{},
   sopScope:'project', agentScope:'project', ruleScope:'project', skillScope:'project', sandboxScope:'project',
   issueRunFilter:'', issueStatusFilter:'', issueAssigneeFilter:'', issueQuery:'', issueView:localStorage.getItem('agentflow.issueView')||'table',
-  issueSnapshotReady:false, issueSnapshotError:'',
+  issueSnapshotReady:false, issueSnapshotError:'', issueListPage:null, issueStats:null, projectIssueStats:null, issueRelatedIssues:[],
+  runListPage:null, runListItems:[], runListTasks:[], runListIssues:[], runStats:null, runStatsQuery:null,
   assetType:'sandboxes', selectedAsset:null, assetQuery:'', assetDirty:false, mcpTab:'installed', mcpScope:'project', mcpMarket:[], mcpQuery:'', editingMCPId:'', poll:null, runStream:null,
   obsTab:'overview', obsDeliveryFilter:'all', obsTraceRunId:null, obsTraceAdapter:'live', obsScope:localStorage.getItem('agentflow.obsScope')==='project'?'project':'user', obsUserFilter:'', obsSourceFilter:'', obsUserFilterReady:false, obsTrendGrain:['day','week','month','all'].includes(localStorage.getItem('agentflow.obsTrendGrain'))?localStorage.getItem('agentflow.obsTrendGrain'):'all', obsPeriodKey:'', obsTrendMetric:['runs','issues','cost'].includes(localStorage.getItem('agentflow.obsTrendMetric'))?localStorage.getItem('agentflow.obsTrendMetric'):'tokens', obsCrossProject:null, drawerOpen:false, issueDetailTab:'overview', issueDetailData:null, propTab:'basic',
   uiScroll:{runId:'', nodeId:'', graphLeft:0, feedTop:0, telTop:0, feedStick:true, telStick:true},
@@ -45,6 +46,13 @@ function paginateList(key, items, size){
   const end=Math.min(start+pageSize, total);
   return {key, page, pages, size:pageSize, start, end, total, items:list.slice(start, end)};
 }
+function serverListPageMeta(payload, request, scope=''){
+  const items=Array.isArray(payload?.items)?payload.items:[];
+  const total=Number.isFinite(Number(payload?.total))?Number(payload.total):items.length;
+  const limit=Number.isFinite(Number(payload?.limit))&&Number(payload?.limit)>0?Number(payload.limit):request.limit;
+  const offset=Number.isFinite(Number(payload?.offset))?Number(payload.offset):request.offset;
+  return {active:true,page:Math.floor(offset/limit)+1,pages:Math.max(1,Math.ceil(total/limit)||1),size:limit,limit,offset,total,hasMore:!!payload.hasMore,scope};
+}
 function pagerHTML(key, p){
   if(!p||p.total<=p.size)return '';
   const page=p.page, pages=p.pages, nums=[];
@@ -64,8 +72,8 @@ function goListPage(key, page){
   if(!state.listPages)state.listPages={};
   state.listPages[key]=Math.max(1, Number(page)||1);
   if(String(key).startsWith('obs-')){if(typeof obsRefreshPaged==='function')obsRefreshPaged(key);else renderObservability()}
-  else if(key==='issues')renderIssues();
-  else if(key==='runs')renderRuns();
+  else if(key==='issues'){if(state.issueListPage?.active&&typeof refreshIssues==='function')refreshIssues();else renderIssues()}
+  else if(key==='runs'){if(state.runListPage?.active&&typeof refreshRuns==='function')refreshRuns(true,true);else renderRuns()}
   else if(key==='mcp')renderMCPManagement();
   const el=document.querySelector(`[data-page-anchor="${key}"]`)||document.querySelector(`[data-pager="${key}"]`);
   if(el)el.scrollIntoView({block:'nearest'});
@@ -1361,9 +1369,9 @@ function bind(){
 	$('#refreshSOPs').onclick=refreshWorkflowMetrics;
   $('#agentSearch').oninput=renderAgents;$('#agentPrev').onclick=agentWizardPrev;$('#agentNext').onclick=agentWizardNext;$$('[data-wizard-steps="agent"] [data-agent-tab]').forEach(b=>b.onclick=()=>setAgentTab(b.dataset.agentTab));$$('[data-wizard-steps="agent-create"] [data-create-step]').forEach(b=>b.onclick=()=>{if(!b.disabled)setAgentCreateStep(Number(b.dataset.createStep))});bindAgentModalInputs();$$('.agent-close').forEach(b=>b.onclick=closeAgentWizard);
   $('#newRunFromRuns')&&($('#newRunFromRuns').onclick=()=>switchView('issues'));
-  $('#runSearch').oninput=e=>{state.runQuery=e.target.value.trim().toLowerCase();resetListPage('runs');renderRuns()};
-  $('#runWorkflowFilter').onchange=e=>{state.runWorkflowFilter=e.target.value;resetListPage('runs');renderRuns()};
-  $('#runFilters').onclick=e=>{const button=e.target.closest('[data-run-filter]');if(!button)return;state.runFilter=button.dataset.runFilter;resetListPage('runs');$$('[data-run-filter]').forEach(x=>x.classList.toggle('active',x===button));renderRuns()};
+  $('#runSearch').oninput=e=>{state.runQuery=e.target.value.trim().toLowerCase();resetListPage('runs');renderRuns();if(typeof refreshServerPagedRuns==='function')refreshServerPagedRuns()};
+  $('#runWorkflowFilter').onchange=e=>{state.runWorkflowFilter=e.target.value;resetListPage('runs');renderRuns();if(typeof refreshServerPagedRuns==='function')refreshServerPagedRuns()};
+  $('#runFilters').onclick=e=>{const button=e.target.closest('[data-run-filter]');if(!button)return;state.runFilter=button.dataset.runFilter;resetListPage('runs');$$('[data-run-filter]').forEach(x=>x.classList.toggle('active',x===button));renderRuns();if(typeof refreshServerPagedRuns==='function')refreshServerPagedRuns()};
   $$('[data-asset-scope]').forEach(btn=>btn.onclick=()=>{if(state.selectedAsset)return;const key=assetScopeKey(state.assetType);if(state[key]!==btn.dataset.assetScope)state.assetQuery='';state[key]=btn.dataset.assetScope;renderAssets()});
   $('#newAsset').onclick=()=>openAssetDetail('__new__');
   $('#assetSearch').oninput=e=>{state.assetQuery=e.target.value;renderAssetGrid()};
@@ -1528,11 +1536,11 @@ function bind(){
   if($('#manageRepositories'))$('#manageRepositories').onclick=openRepositoryModal;
   $$('.repository-close').forEach(b=>b.onclick=()=>$('#repositoryModal').classList.remove('open'));
   if($('#repositoryForm'))$('#repositoryForm').onsubmit=saveRepository;
-  $('#sourceFilter').onchange=e=>{state.sourceFilter=e.target.value;resetListPage('issues');renderIssues()};
-  $('#issueStatusFilter')&&($('#issueStatusFilter').onchange=e=>{state.issueStatusFilter=e.target.value;resetListPage('issues');renderIssues()});
-  $('#issueAssigneeFilter')&&($('#issueAssigneeFilter').onchange=e=>{state.issueAssigneeFilter=e.target.value;resetListPage('issues');renderIssues()});
-  $('#issueRunFilter').onchange=e=>{state.issueRunFilter=e.target.value;resetListPage('issues');renderIssues()};
-  $('#issueSearch').oninput=e=>{state.issueQuery=e.target.value.trim().toLowerCase();resetListPage('issues');renderIssues()};
+  $('#sourceFilter').onchange=e=>{state.sourceFilter=e.target.value;resetListPage('issues');renderIssues();if(typeof refreshServerPagedIssues==='function')refreshServerPagedIssues()};
+  $('#issueStatusFilter')&&($('#issueStatusFilter').onchange=e=>{state.issueStatusFilter=e.target.value;resetListPage('issues');renderIssues();if(typeof refreshServerPagedIssues==='function')refreshServerPagedIssues()});
+  $('#issueAssigneeFilter')&&($('#issueAssigneeFilter').onchange=e=>{state.issueAssigneeFilter=e.target.value;resetListPage('issues');renderIssues();if(typeof refreshServerPagedIssues==='function')refreshServerPagedIssues()});
+  $('#issueRunFilter').onchange=e=>{state.issueRunFilter=e.target.value;resetListPage('issues');renderIssues();if(typeof refreshServerPagedIssues==='function')refreshServerPagedIssues()};
+  $('#issueSearch').oninput=e=>{state.issueQuery=e.target.value.trim().toLowerCase();resetListPage('issues');renderIssues();if(typeof refreshServerPagedIssues==='function')refreshServerPagedIssues()};
   $$('.issue-close').forEach(b=>b.onclick=cancelIssueEdit);
   $('#issueForm').onsubmit=saveIssue;
   $('#dispatchIssue').onclick=dispatchIssue;
@@ -1858,7 +1866,8 @@ async function reloadMembershipScopedData(){
     const shell=await api('/api/bootstrap',{silent:true});
     for(const key of MEMBERSHIP_SCOPED_SHELL_KEYS)if(Array.isArray(shell?.[key]))state.data[key]=shell[key];
   }catch{}
-  if(typeof refreshIssues==='function')await refreshIssues();
+  if(typeof refreshIssues==='function')await refreshIssues({allProjects:true});
+  if(typeof refreshProjectIssueStats==='function')await refreshProjectIssueStats();
 }
 // Adopting a built-in template copies its roles, rules, skills and default MCPs
 // into the project on the server. Reload the catalog lists the designer and the
@@ -2344,8 +2353,10 @@ async function selectProject(projectId){
   const frame=$('#chatNextFrame');
   if(frame?.contentWindow)frame.contentWindow.postMessage({type:'agentflow-project-context',projectId},location.origin);
   closeScheduleJobModal();
-  if(state.projectFilter!==projectId&&state.drawerOpen)closeIssueDrawer();
+  const projectChanged=state.projectFilter!==projectId;
+  if(projectChanged&&state.drawerOpen)closeIssueDrawer();
   state.projectFilter=projectId;state.selectedIssue=null;
+  if(projectChanged){state.issueSnapshotReady=false;state.issueSnapshotError='';state.issueListPage=null;state.issueRelatedIssues=[];state.issueStats=null;state.runListPage=null;state.runListItems=[];state.runListTasks=[];state.runListIssues=[];state.runStats=null;state.runStatsQuery=null;}
   if(followProjectDetail){
     const tab=state.projectAdminTab;
     resetProjectAdminDetail();
@@ -2371,6 +2382,13 @@ async function selectProject(projectId){
   if($('#observabilityView').classList.contains('active'))refreshObs();
   if($('#evolutionView')?.classList.contains('active')&&typeof renderEvolutionView==='function')renderEvolutionView();
   if($('#sopsView').classList.contains('active'))refreshWorkflowMetrics();
+  if(projectChanged&&typeof refreshIssues==='function'){
+    refreshIssues().then(()=>{
+      renderRuns();renderApprovals(true);renderProjectAdmin();
+      if($('#dashboardView').classList.contains('active'))renderDashboard();
+    }).catch(()=>{});
+  }
+  if(projectChanged&&activeViewName()==='runs'&&typeof refreshRuns==='function')refreshRuns(true,true);
   return true;
 }
 async function applyFlowRoute(){
@@ -2567,8 +2585,8 @@ function switchView(name){
   if(name==='platform')renderPlatformAdminPanel();
   if(name==='projects'){
     renderProjectAdmin();
-    if(!staying)refreshIssues().then(()=>{
-      if(activeViewName()==='projects'&&!state.projectAdminDetailId)renderProjectList();
+    if(!staying && typeof refreshProjectIssueStats==='function')refreshProjectIssueStats().then(()=>{
+      if(activeViewName()==='projects')renderProjectAdmin();
     });
   }
   if(name==='projectCredentials')loadProjectCredentialsPage();

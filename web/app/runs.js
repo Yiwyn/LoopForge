@@ -84,6 +84,10 @@ function applyRunPayload(run,{list=true}={}){
     if(!state.data.runs)state.data.runs=[];
     state.data.runs=sortRunsDescending([{...run,telemetry:undefined,logs:undefined},...state.data.runs]);
   }
+  if(state.runListPage?.active){
+    const pageIndex=(state.runListItems||[]).findIndex(x=>x.id===run.id);
+    if(pageIndex>=0)state.runListItems[pageIndex]={...state.runListItems[pageIndex],...run,telemetry:undefined,logs:undefined};
+  }
   if(list)renderRuns();
   if(shouldPatchRunLive(run))patchRunLive(run);else renderRunDetail(run);
   const ec=run.executionContext;
@@ -173,8 +177,11 @@ function sortRunsDescending(runs){
   });
 }
 let queuedRunRefreshTimer=null;
+function runListSource(){
+  return state.runListPage?.active?(state.runListItems||[]):scopedRuns(sopRuns(state.data.runs));
+}
 function queuedRunListVisible(){return !document.hidden&&activeViewName()==='runs'&&$('#runsListSection')?.hidden===false}
-function queuedRunRefreshNeeded(){return queuedRunListVisible()&&scopedRuns(sopRuns(state.data.runs)).some(r=>r.status==='queued')}
+function queuedRunRefreshNeeded(){return queuedRunListVisible()&&runListSource().some(r=>r.status==='queued')}
 function stopQueuedRunRefresh(){clearInterval(queuedRunRefreshTimer);queuedRunRefreshTimer=null}
 function syncQueuedRunRefresh(){
   if(!queuedRunRefreshNeeded()){stopQueuedRunRefresh();return}
@@ -182,12 +189,112 @@ function syncQueuedRunRefresh(){
   queuedRunRefreshTimer=setInterval(()=>{if(!queuedRunRefreshNeeded()){stopQueuedRunRefresh();return}refreshRuns(true,true)},4000);
 }
 document.addEventListener('visibilitychange',()=>{syncQueuedRunRefresh();if(queuedRunRefreshNeeded())refreshRuns(true,true)});
-let refreshRunsPending=null;
-async function refreshRuns(background=false,runsView=false){
-  if(refreshRunsPending)return refreshRunsPending;
+function runListRequestQuery(scope){
+  const page=Math.max(1,Number(state.listPages?.runs||1)||1);
+  const limit=listPageSize('runs');
+  const offset=(page-1)*limit;
+  const params=[];
+  if(scope)params.push('projectId='+encodeURIComponent(scope));
+  params.push('limit='+limit,'offset='+offset);
+  if(state.runWorkflowFilter)params.push('workflowId='+encodeURIComponent(state.runWorkflowFilter));
+  if(state.runQuery)params.push('q='+encodeURIComponent(state.runQuery));
+  if(state.runFilter&&state.runFilter!=='all')params.push('filter='+encodeURIComponent(state.runFilter));
+  return {page,limit,offset,query:'?'+params.join('&')};
+}
+function runListStatsQuery(scope){
+  const params=[];
+  if(scope)params.push('projectId='+encodeURIComponent(scope));
+  if(state.runWorkflowFilter)params.push('workflowId='+encodeURIComponent(state.runWorkflowFilter));
+  if(state.runQuery)params.push('q='+encodeURIComponent(state.runQuery));
+  return params.length?'?'+params.join('&'):'';
+}
+function currentRunStats(){
+  if(!state.runListPage?.active||!state.runStats||typeof state.runStats.total!=='number')return null;
+  if(typeof activeViewName==='function'&&activeViewName()!=='runs')return null;
+  if(state.runStatsQuery!==runListStatsQuery(state.projectFilter||''))return null;
+  return state.runStats;
+}
+function applyRunStats(stats,query,scope){
+  if(!stats||typeof stats.total!=='number'){state.runStats=null;state.runStatsQuery=null;return false}
+  if(scope&&stats.projectId&&stats.projectId!==scope)return false;
+  state.runStats=stats;state.runStatsQuery=query;return true;
+}
+function refreshServerPagedRuns(){if(state.runListPage?.active&&typeof refreshRuns==='function')refreshRuns(true,true)}
+let refreshRunsPending=null,refreshRunsQueued=null,refreshRunsQueuedArgs=null;
+function refreshRuns(background=false,runsView=false){
+  if(refreshRunsPending){
+    refreshRunsQueuedArgs=[background,runsView];
+    return refreshRunsQueued||=refreshRunsPending.then(()=>{
+      refreshRunsQueued=null;
+      const args=refreshRunsQueuedArgs;
+      refreshRunsQueuedArgs=null;
+      return refreshRuns(args[0],args[1]);
+    });
+  }
   refreshRunsPending=(async()=>{
     try{
       const opt=background?{silent:true}:{};
+      if(runsView){
+        const scope=state.projectFilter||'';
+        const request=runListRequestQuery(scope),statsQuery=runListStatsQuery(scope);
+        const [payload,stats]=await Promise.all([
+          api('/api/runs'+request.query,opt),
+          api('/api/run-stats'+statsQuery,opt).catch(()=>null),
+        ]);
+        if(payload&&!Array.isArray(payload)&&Array.isArray(payload.items)){
+          const stillCurrent=()=>(state.projectFilter||'')===scope&&runListRequestQuery(scope).query===request.query&&runListStatsQuery(scope)===statsQuery;
+          if(!stillCurrent())return;
+          const meta=serverListPageMeta(payload,request,scope);
+          state.runListPage=meta;
+          state.runListItems=Array.isArray(payload.items)?payload.items:[];
+          state.runListTasks=Array.isArray(payload.tasks)?payload.tasks:[];
+          const existingIssues=new Map((state.runListIssues||[]).map(i=>[i.id,i]));
+          for(const item of Array.isArray(payload.issues)?payload.issues:[]){
+            const previous=existingIssues.get(item.id);
+            if(!previous||'description' in item||!('description' in previous))existingIssues.set(item.id,item);
+          }
+          state.runListIssues=[...existingIssues.values()];
+          if(state.listPages)state.listPages.runs=meta.page;
+          applyRunStats(stats,statsQuery,scope);
+          updateApprovalBadge();
+          renderRuns();
+          const showingRuns=activeViewName()==='runs';
+          const current=state.activeRun,detail=$('#runDetail');
+          if(showingRuns&&current?.id&&current.id===state.selectedRun&&detail?.dataset.runId===current.id&&
+            detail.dataset.issueTitle!==(runContext(current).issue?.title||'')){
+            renderRunDetail(current);
+          }
+          return;
+        }
+        state.runListPage=null;state.runListItems=[];state.runListTasks=[];state.runListIssues=[];state.runStats=null;state.runStatsQuery=null;
+        let list=Array.isArray(payload)?payload:(payload===null?[]:null);
+        if(!list){const fallback=await api('/api/runs',opt);list=Array.isArray(fallback)?fallback:[];}
+        state.data.runs=sortRunsDescending(list);
+        updateApprovalBadge();
+        renderRuns();
+        const contextOpt=background?{silent:true}:opt;
+        const [tasks,issues]=await Promise.all([api('/api/tasks',contextOpt),api('/api/issues',contextOpt)]);
+        state.data.tasks=tasks===null?[]:tasks;
+        state.data.issues=issues===null?[]:issues;
+        const showingRuns=activeViewName()==='runs';
+        if(showingRuns)renderRuns();
+        const current=state.activeRun,detail=$('#runDetail');
+        if(showingRuns&&current?.id&&current.id===state.selectedRun&&detail?.dataset.runId===current.id&&
+          detail.dataset.issueTitle!==(runContext(current).issue?.title||'')){
+          renderRunDetail(current);
+        }
+        if(!state.selectedRun)return;
+        const summary=state.data.runs.find(x=>x.id===state.selectedRun);
+        if(!summary){
+          if($('#runsDetailSection')?.hidden===false)return;
+          state.selectedRun=null;state.activeRun=null;renderRunDetail(null);
+          return;
+        }
+        if(background||$('#runsDetailSection')?.hidden===false)return;
+        selectRun(state.selectedRun,true);
+        return;
+      }
+      state.runListPage=null;state.runListItems=[];state.runListTasks=[];state.runListIssues=[];state.runStats=null;state.runStatsQuery=null;
       const list=sortRunsDescending(await api('/api/runs',opt));
       state.data.runs=list;
       updateApprovalBadge();
@@ -195,8 +302,8 @@ async function refreshRuns(background=false,runsView=false){
       if(runsView||!background){
         const contextOpt=runsView?{silent:true}:opt;
         const [tasks,issues]=await Promise.all([api('/api/tasks',contextOpt),api('/api/issues',contextOpt)]);
-        state.data.tasks=tasks;
-        state.data.issues=issues;
+        state.data.tasks=tasks===null?[]:tasks;
+        state.data.issues=issues===null?[]:issues;
         const showingRuns=activeViewName()==='runs';
         if(!runsView||showingRuns)renderRuns();
         // A direct run link can finish loading before its requirement metadata.
@@ -216,8 +323,7 @@ async function refreshRuns(background=false,runsView=false){
       if(background||$('#runsDetailSection')?.hidden===false)return;
       selectRun(state.selectedRun,true);
     }catch(e){if(!background)toast(e.message)}
-    finally{refreshRunsPending=null}
-  })();
+  })().finally(()=>{refreshRunsPending=null});
   return refreshRunsPending;
 }
 function runProgress(r){const nodes=Object.values(r.nodes||{}).filter(Boolean),done=nodes.filter(n=>['succeeded','skipped','failed','cancelled'].includes(runNodeForDisplay(r,n).status)).length,total=Math.max(nodes.length,done);return {done:Math.min(done,total),total,pct:total?Math.round(Math.min(done,total)*100/total):0}}
@@ -248,9 +354,11 @@ function runTimingTitle(r){const t=runTiming(r);return `执行 ${duration(t.exec
 function runWallNote(r){const t=runTiming(r);return t.waiting>=60000?` · 端到端 ${duration(t.wall)}（等待 ${duration(t.waiting)}）`:''}
 function relativeTime(value){const seconds=Math.max(0,Math.floor((Date.now()-new Date(value))/1000));if(seconds<60)return '刚刚';if(seconds<3600)return `${Math.floor(seconds/60)} 分钟前`;if(seconds<86400)return `${Math.floor(seconds/3600)} 小时前`;return `${Math.floor(seconds/86400)} 天前`}
 function runContext(r){
-  const issueId=r?.executionContext?.issueId||(state.data.tasks||[]).find(t=>t.runId===r?.id)?.issueId;
-  const task=(state.data.tasks||[]).find(t=>t.runId===r?.id)||(issueId?(state.data.tasks||[]).find(t=>t.issueId===issueId):null)||null;
-  const issue=issueId&&(state.data.issues||[]).find(i=>i.id===issueId);
+  const tasks=state.runListTasks?.length?[...state.runListTasks,...(state.data.tasks||[])]:(state.data.tasks||[]);
+  const issues=state.runListIssues?.length?[...state.runListIssues,...(state.data.issues||[])]:(state.data.issues||[]);
+  const issueId=r?.executionContext?.issueId||tasks.find(t=>t.runId===r?.id)?.issueId;
+  const task=tasks.find(t=>t.runId===r?.id)||(issueId?(tasks.find(t=>t.issueId===issueId)):null)||null;
+  const issue=issueId&&issues.find(i=>i.id===issueId);
   const project=issue&&(state.data.projects||[]).find(p=>p.id===issue.projectId);
   return {task,issue,project}
 }
@@ -266,15 +374,18 @@ function taskTriggerInfo(task){
 }
 function taskTriggerBadge(task){const info=taskTriggerInfo(task);return `<span class="run-trigger ${info.kind}" title="${escapeHTML(info.title||'触发来源')}">${escapeHTML(info.label)}</span>`}
 function renderRunOverview(){
-  const runs=scopedRuns(sopRuns(state.data.runs));
-  const finished=runs.filter(r=>r.status==='succeeded').length;
-  const successBase=finished+runs.filter(r=>r.status==='failed').length;
+  const page=state.runListPage?.active?state.runListPage:null;
+  const stats=page?currentRunStats():null;
+  const runs=page?(state.runListItems||[]):scopedRuns(sopRuns(state.data.runs));
+  const finished=stats?Number(stats.succeeded||0):runs.filter(r=>r.status==='succeeded').length;
+  const successBase=stats?finished+Number(stats.failed||0):finished+runs.filter(r=>r.status==='failed').length;
   const rate=successBase?Math.round(finished*100/successBase):0;
-  const totalTokens=runs.reduce((n,r)=>n+Number(r.usage?.totalTokens||0),0);
+  const totalTokens=stats?Number(stats.totalTokens||0):runs.reduce((n,r)=>n+Number(r.usage?.totalTokens||0),0);
+  const totalRuns=stats?Number(stats.total||0):runs.length;
   const scope=state.projectFilter?lfT('本项目累计','Project totals'):lfT('可见范围累计','Totals in visible scope');
   $('#runOverview').setAttribute('aria-label',scope);
-  $('#runOverview').innerHTML=`<span class="run-scope-label" data-i18n-data>${scope}</span><span class="run-kpi" title="成功率 = 已完成 ÷（已完成 + 失败）"><span>成功率</span><b>${rate}%</b><small>${successBase} 次已结束</small></span><span class="run-kpi"><span>Token</span><b>${formatTokens(totalTokens)}</b><small>${runs.length} 次</small></span>`;
-  const liveState=$('#runsLiveState'),on=liveRuns().some(runLiveState)||runs.some(r=>r.status==='queued');
+  $('#runOverview').innerHTML=`<span class="run-scope-label" data-i18n-data>${scope}</span><span class="run-kpi" title="成功率 = 已完成 ÷（已完成 + 失败）"><span>成功率</span><b>${rate}%</b><small>${successBase} 次已结束</small></span><span class="run-kpi"><span>Token</span><b>${formatTokens(totalTokens)}</b><small>${totalRuns} 次</small></span>`;
+  const liveState=$('#runsLiveState'),on=stats?Boolean(stats.live):(liveRuns().some(runLiveState)||runs.some(r=>r.status==='queued'));
   liveState.classList.toggle('active',on);
   const text=liveState.querySelector('[data-live-text]');if(text)text.textContent=on?'实时更新中':'暂无进行中的运行';
 }
@@ -324,8 +435,11 @@ function runRowHTML(r,workflows){
   return `<div class="run-card run-row ${state.selectedRun===r.id?'active':''}" data-id="${escapeHTML(r.id)}" role="listitem" tabindex="0">${runIconSlot(group?'chat':'workflow',15,'run-glyph')}<div class="run-row-main"><b class="run-row-title" title="${escapeHTML(title)}" data-i18n-data>${escapeHTML(title)}</b><div class="run-row-meta">${r.workflowSnapshot?.generic?'<span class="run-chip">通用</span>':''}${meta}</div></div><span class="run-row-status">${runStatusBadgeHTML(r)}</span>${progress}${time}<div class="run-row-actions">${actions}</div></div>`;
 }
 function renderRunFilterCounts(base){
-  const counts=Object.fromEntries(RUN_FILTER_KEYS.map(k=>[k,0]));
-  for(const r of base)for(const k of RUN_FILTER_KEYS)if(runMatchesFilter(r,k))counts[k]++;
+  const serverCounts=state.runListPage?.active?currentRunStats()?.counts:null;
+  const counts=serverCounts&&typeof serverCounts==='object'
+    ?Object.fromEntries(RUN_FILTER_KEYS.map(k=>[k,Number(serverCounts[k]||0)]))
+    :Object.fromEntries(RUN_FILTER_KEYS.map(k=>[k,0]));
+  if(!serverCounts)for(const r of base)for(const k of RUN_FILTER_KEYS)if(runMatchesFilter(r,k))counts[k]++;
   $$('#runFilters [data-run-filter]').forEach(btn=>{
     const key=btn.dataset.runFilter,n=counts[key]||0,count=btn.querySelector('.sliding-tab-count');
     const active=key===(state.runFilter||'all');
@@ -343,10 +457,11 @@ function openScopedRunList(filter='all',workflowId=''){
   state.runQuery='';
   $('#runSearch').value='';
   resetListPage('runs');
-  if(activeViewName()==='runs')showRunList();else switchView('runs');
+  if(activeViewName()==='runs'){showRunList();if(state.runListPage?.active)refreshRuns(true,true);}else switchView('runs');
 }
 function renderRuns(){
-  const projectRuns=sortRunsDescending(scopedRuns(sopRuns(state.data.runs)));
+  const serverPage=state.runListPage?.active?state.runListPage:null;
+  const projectRuns=sortRunsDescending(scopedRuns(sopRuns(serverPage?state.runListItems:state.data.runs)));
   const workflows=new Map(catalogWorkflows().map(w=>[w.id,w]));
   for(const run of projectRuns){
     if(!run.workflowId||workflows.has(run.workflowId))continue;
@@ -377,16 +492,21 @@ function renderRuns(){
       state.runQuery='';
       resetListPage('runs');
       renderRuns();
+      if(typeof refreshServerPagedRuns==='function')refreshServerPagedRuns();
       input.focus();
     };
   }
   renderRunFilterCounts(base);
   const runs=base.filter(r=>runMatchesFilter(r,state.runFilter||'all'));
-  $('#runListCount')&&($('#runListCount').textContent=`${runs.length} 条`);const list=$('#runList');
+  const totalRuns=serverPage?serverPage.total:runs.length;
+  $('#runListCount')&&($('#runListCount').textContent=`${totalRuns} 条`);const list=$('#runList');
   const focusedRow=document.activeElement?.closest?.('#runList .run-card'),focusedPart=focusedRow&&document.activeElement.matches('.run-view-btn')?'.run-view-btn':'';
-  const pagedRuns=paginateList('runs', runs);
+  const pagedRuns=serverPage
+    ?{key:'runs',page:serverPage.page,pages:serverPage.pages,size:serverPage.limit,start:serverPage.offset,end:serverPage.offset+runs.length,total:serverPage.total,items:runs}
+    :paginateList('runs', runs);
   const hasFilters=Boolean(state.runWorkflowFilter||state.runQuery||(state.runFilter&&state.runFilter!=='all'));
-  const empty=projectRuns.length&&hasFilters
+  const anyRuns=serverPage?(currentRunStats()?.total??serverPage.total):projectRuns.length;
+  const empty=anyRuns&&hasFilters
     ? ['search',lfT('没有匹配的运行','No matching runs'),lfT('清除筛选条件，或换一个关键词。','Clear the filters or try another search term.'),[['clear',lfT('清除筛选','Clear filters')]]]
     : ['workflow',lfT('当前范围还没有运行记录','No runs in this scope yet'),lfT('从需求派发 LOOP 后，可在这里查看进度和交付结果。','Start a LOOP from a requirement to see its progress and deliverables here.'),[['issues',lfT('前往需求列表','Go to requirements')],['sops',lfT('选择流程','Choose a workflow')]]];
   const definitions=[...workflows.values()];
@@ -395,7 +515,7 @@ function renderRuns(){
     if(button.dataset.runEmptyAction==='clear')openScopedRunList();else switchView(button.dataset.runEmptyAction);
   });
   const pager=$('#runPager');
-  pager.innerHTML=`<span class="run-total">共 ${runs.length} 条</span>${pagerHTML('runs', pagedRuns)}`;
+  pager.innerHTML=`<span class="run-total">共 ${totalRuns} 条</span>${pagerHTML('runs', pagedRuns)}`;
   hydrateRunIcons($('#runsView'));
   list.querySelectorAll('.run-card').forEach(el=>{
     el.onclick=(e)=>{if(e.target.closest('.run-view-btn'))return;showRunDetail(el.dataset.id)};
@@ -460,6 +580,17 @@ async function loadSelectedRunDetail(id,{background=false}={}){
   try{
     const run=await api(`/api/runs/${encodeURIComponent(id)}`,{silent:true});
     if(!isCurrent())return;
+    const issueId=run?.executionContext?.issueId||(state.runListTasks||[]).find(t=>t.runId===run?.id)?.issueId||'';
+    if(issueId){
+      const global=(state.data.issues||[]).find(i=>i.id===issueId);
+      if(global)state.runListIssues=[global,...(state.runListIssues||[]).filter(i=>i.id!==issueId)];
+      else try{
+        const detail=await api(`/api/issues/${encodeURIComponent(issueId)}`,{silent:true});
+        const issue=detail?.issue||detail;
+        if(issue?.id)state.runListIssues=[issue,...(state.runListIssues||[]).filter(i=>i.id!==issue.id)];
+      }catch{}
+      if(!isCurrent())return;
+    }
     await loadRunMachineMetadata(run);
     if(!isCurrent())return;
     const current=state.activeRun;

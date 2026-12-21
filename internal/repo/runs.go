@@ -119,6 +119,250 @@ func (r *RunsRepo) Runs() []domain.Run {
 	return out
 }
 
+// uniqueIDs trims, drops empty values and keeps insertion order.
+func uniqueIDs(ids []string) []string {
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+// runListSnapshotExpr projects only the frozen workflow metadata needed by a
+// list row. The workflow graph and node definitions are loaded from the
+// catalog or node summaries instead of transferring the full snapshot.
+func (r *RunsRepo) runListSnapshotExpr() string {
+	if r.isMySQL() {
+		return `JSON_OBJECT('id', JSON_UNQUOTE(JSON_EXTRACT(snapshot, '$.id')), 'name', JSON_UNQUOTE(JSON_EXTRACT(snapshot, '$.name')),
+			'collaborationMode', JSON_UNQUOTE(JSON_EXTRACT(snapshot, '$.collaborationMode')), 'status', JSON_UNQUOTE(JSON_EXTRACT(snapshot, '$.status')),
+			'version', JSON_EXTRACT(snapshot, '$.version'), 'publishedRevision', JSON_EXTRACT(snapshot, '$.publishedRevision')) AS snapshot`
+	}
+	return `json_object('id', json_extract(snapshot, '$.id'), 'name', json_extract(snapshot, '$.name'),
+		'collaborationMode', json_extract(snapshot, '$.collaborationMode'), 'status', json_extract(snapshot, '$.status'),
+		'version', json_extract(snapshot, '$.version'), 'publishedRevision', json_extract(snapshot, '$.publishedRevision')) AS snapshot`
+}
+
+// RunsForIssueList loads compact run summaries for requirement list rows. It
+// avoids wide input/snapshot/repository/timing projections and artifact/event
+// child queries; only node summaries are attached so list state can be computed
+// from the current page of requirements.
+func (r *RunsRepo) RunsForIssueList(issueIDs []string, extraRunIDs []string) ([]domain.Run, error) {
+	ids := uniqueIDs(issueIDs)
+	extra := uniqueIDs(extraRunIDs)
+	if len(ids) == 0 && len(extra) == 0 {
+		return []domain.Run{}, nil
+	}
+	q := r.DB
+	first := true
+	if len(ids) > 0 {
+		issueExpr := r.sqlExecutionContextJSONText("issueId")
+		for start := 0; start < len(ids); start += 500 {
+			batch := ids[start:min(start+500, len(ids))]
+			if first {
+				q = q.Where(issueExpr+" IN ?", batch)
+				first = false
+			} else {
+				q = q.Or(issueExpr+" IN ?", batch)
+			}
+		}
+	}
+	for start := 0; start < len(extra); start += 500 {
+		batch := extra[start:min(start+500, len(extra))]
+		if first {
+			q = q.Where("id IN ?", batch)
+			first = false
+		} else {
+			q = q.Or("id IN ?", batch)
+		}
+	}
+	var rows []runRow
+	if err := q.Select("id", "kind", "workflow_id", "status", r.runListSnapshotExpr(), "execution_context", "created_at", "updated_at").
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(rows))
+	out := make([]domain.Run, 0, len(rows))
+	for _, row := range rows {
+		if seen[row.ID] {
+			continue
+		}
+		seen[row.ID] = true
+		run := runFromRow(row)
+		if run.ExecutionContext.IsEvolutionReplay() {
+			continue
+		}
+		out = append(out, run)
+	}
+	runIDs := make([]string, 0, len(out))
+	for _, run := range out {
+		runIDs = append(runIDs, run.ID)
+	}
+	nodes, err := r.runNodeSummaries(runIDs)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.attachWaitingApprovers(nodes); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		if n := nodes[out[i].ID]; n != nil {
+			out[i].Nodes = n
+		} else {
+			out[i].Nodes = map[string]*domain.NodeRun{}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	return out, nil
+}
+
+// SOPRunsForStats returns compact non-workspace run headers for requirement
+// statistics. It loads nodes only for waiting runs so approval counts can use
+// the copied approver metadata without hydrating full run summaries.
+func (r *RunsRepo) SOPRunsForStats(projectID string, issueIDs []string) []domain.Run {
+	q := r.DB.Where("COALESCE(kind, '') <> ?", domain.RunKindWorkspace)
+	if projectID = strings.TrimSpace(projectID); projectID != "" {
+		projectExpr := r.sqlExecutionContextJSONText("projectId")
+		issueExpr := r.sqlExecutionContextJSONText("issueId")
+		ids := uniqueIDs(issueIDs)
+		if len(ids) > 0 {
+			conds := make([]string, 0, len(ids)/500+1)
+			args := []any{projectID}
+			conds = append(conds, "(COALESCE("+projectExpr+", '') = '' AND ("+issueExpr+" IN ?")
+			for start := 0; start < len(ids); start += 500 {
+				batch := ids[start:min(start+500, len(ids))]
+				if start > 0 {
+					conds = append(conds, " OR "+issueExpr+" IN ?")
+				}
+				args = append(args, batch)
+			}
+			conds = append(conds, "))")
+			q = q.Where(projectExpr+" = ? OR "+strings.Join(conds, ""), args...)
+		} else {
+			q = q.Where(projectExpr+" = ? OR COALESCE("+projectExpr+", '') = ''", projectID)
+		}
+	}
+	var rows []runRow
+	if err := q.Select("id", "kind", "workflow_id", "status", r.runListSnapshotExpr(), "execution_context", "created_at", "updated_at").
+		Find(&rows).Error; err != nil {
+		return []domain.Run{}
+	}
+	seen := make(map[string]bool, len(rows))
+	out := make([]domain.Run, 0, len(rows))
+	var waiting []string
+	for _, row := range rows {
+		if seen[row.ID] {
+			continue
+		}
+		seen[row.ID] = true
+		run := runFromRow(row)
+		out = append(out, run)
+		if run.Status == "waiting" {
+			waiting = append(waiting, run.ID)
+		}
+	}
+	if len(waiting) > 0 {
+		if nodes, err := r.runNodeSummaries(waiting); err == nil {
+			if err := r.attachWaitingApprovers(nodes); err == nil {
+				for i := range out {
+					if out[i].Status == "waiting" {
+						if n := nodes[out[i].ID]; n != nil {
+							out[i].Nodes = n
+						}
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// RunListHeaders loads compact SOP run headers with node summaries for the
+// run list filters, pagination and statistics. Wide repository/human-context
+// fields, artifact counts and timing events stay off this path.
+func (r *RunsRepo) RunListHeaders(projectID string) ([]domain.Run, error) {
+	q := r.DB.Where("COALESCE(kind, '') <> ?", domain.RunKindWorkspace)
+	if projectID = strings.TrimSpace(projectID); projectID != "" {
+		expr := r.sqlExecutionContextJSONText("projectId")
+		issueExpr := r.sqlExecutionContextJSONText("issueId")
+		q = q.Where("("+expr+" = ? OR (COALESCE("+expr+", '') = '' AND EXISTS (SELECT 1 FROM issues WHERE issues.id = "+issueExpr+" AND issues.project_id = ?)))", projectID, projectID)
+	}
+	var rows []runRow
+	if err := q.Select("id", "kind", "workflow_id", "status", "pause_requested", "cancel_requested",
+		"SUBSTR(input, 1, 500) AS input", r.runListSnapshotExpr(), "execution_context", "usage_json", "created_at", "updated_at").
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make([]domain.Run, 0, len(rows))
+	for _, row := range rows {
+		run := runFromRow(row)
+		if run.ExecutionContext.IsEvolutionReplay() {
+			continue
+		}
+		out = append(out, run)
+	}
+	ids := make([]string, 0, len(out))
+	for _, run := range out {
+		ids = append(ids, run.ID)
+	}
+	nodes, err := r.runNodeSummaries(ids)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.attachWaitingApprovers(nodes); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		if n := nodes[out[i].ID]; n != nil {
+			out[i].Nodes = n
+		} else {
+			out[i].Nodes = map[string]*domain.NodeRun{}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	return out, nil
+}
+
+// AttachRunTiming fills Timing for a page of runs using their recorded timing
+// events instead of the wall-clock fallback computed from node timestamps.
+func (r *RunsRepo) AttachRunTiming(runs []domain.Run) error {
+	ids := make([]string, 0, len(runs))
+	for _, run := range runs {
+		ids = append(ids, run.ID)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	events, err := r.runTimingEvents(ids)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	for i := range runs {
+		timing := domain.ComputeRunTiming(runs[i], events[runs[i].ID], now)
+		runs[i].Timing = &timing
+	}
+	return nil
+}
+
 // RunSummaries returns list-safe Run data. The database removes large node
 // output and workflow snapshots before transfer instead of loading them just to
 // discard them in the HTTP layer.
@@ -159,9 +403,11 @@ func (r *RunsRepo) runSummariesFor(filter domain.AnalyticsFilter, issueID string
 	}
 	if projectID := strings.TrimSpace(filter.ProjectID); projectID != "" {
 		expr := r.sqlExecutionContextJSONText("projectId")
-		// Keep legacy rows with an empty project stamp; FilterRunsByProject
-		// still resolves those through the linked issue.
-		q = q.Where(expr+" = ? OR "+expr+" IS NULL OR "+expr+" = ''", projectID)
+		issueExpr := r.sqlExecutionContextJSONText("issueId")
+		// Legacy rows carry an empty project stamp and get their project from
+		// the linked issue; keep only those whose issue belongs to the target
+		// project instead of loading every unstamped run and filtering in Go.
+		q = q.Where("("+expr+" = ? OR (COALESCE("+expr+", '') = '' AND EXISTS (SELECT 1 FROM issues WHERE issues.id = "+issueExpr+" AND issues.project_id = ?)))", projectID, projectID)
 	}
 	if !filter.From.IsZero() {
 		q = q.Where("created_at >= ?", filter.From)
@@ -179,14 +425,7 @@ func (r *RunsRepo) runSummariesFor(filter domain.AnalyticsFilter, issueID string
 	//（master 用 LEFT(input, 500)，使 handler 的 clip 不再追加省略号）。
 	// Keep the frozen LOOP identity, collaboration mode, and publication metadata
 	// used in analytics. The graph, scripts, and commands stay in the database.
-	snapshotExpr := `json_object('id', json_extract(snapshot, '$.id'), 'name', json_extract(snapshot, '$.name'),
-		'collaborationMode', json_extract(snapshot, '$.collaborationMode'), 'status', json_extract(snapshot, '$.status'),
-		'version', json_extract(snapshot, '$.version'), 'publishedRevision', json_extract(snapshot, '$.publishedRevision')) AS snapshot`
-	if r.isMySQL() {
-		snapshotExpr = `JSON_OBJECT('id', JSON_UNQUOTE(JSON_EXTRACT(snapshot, '$.id')), 'name', JSON_UNQUOTE(JSON_EXTRACT(snapshot, '$.name')),
-			'collaborationMode', JSON_UNQUOTE(JSON_EXTRACT(snapshot, '$.collaborationMode')), 'status', JSON_UNQUOTE(JSON_EXTRACT(snapshot, '$.status')),
-			'version', JSON_EXTRACT(snapshot, '$.version'), 'publishedRevision', JSON_EXTRACT(snapshot, '$.publishedRevision')) AS snapshot`
-	}
+	snapshotExpr := r.runListSnapshotExpr()
 	// No SQL ORDER BY: the projection carries wide JSON/TEXT columns
 	// (execution_context, snapshot, repositories, human_context), and MySQL
 	// filesorts the whole row before returning it, which fails with

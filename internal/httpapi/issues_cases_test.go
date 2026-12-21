@@ -210,10 +210,10 @@ func TestIssuesMoreDirectHelpers(t *testing.T) {
 	if !csvContainsFold("", "anything") || !csvContainsFold("TODO, done", "todo") || csvContainsFold("todo", "done") {
 		t.Fatal("csv matching failed")
 	}
-	if got, err := parseIssueListInt(" ", 17); err != nil || got != 17 {
+	if got, err := parseListInt(" ", 17); err != nil || got != 17 {
 		t.Fatalf("default integer: %d %v", got, err)
 	}
-	if _, err := parseIssueListInt("nope", 0); err == nil {
+	if _, err := parseListInt("nope", 0); err == nil {
 		t.Fatal("invalid integer accepted")
 	}
 }

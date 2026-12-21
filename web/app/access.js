@@ -504,7 +504,7 @@ function commandCatalog(){
 let commandOpener,commandLoad;
 function loadCommandScope(){
   if(commandLoad)return;
-  commandLoad=refreshIssues().finally(()=>{commandLoad=null;if(!$('#commandPalette').hidden)renderCommandResults(true)});
+  commandLoad=refreshIssues({allProjects:true}).finally(()=>{commandLoad=null;if(!$('#commandPalette').hidden)renderCommandResults(true)});
 }
 function openCommandPalette(){
   if(!state.data)return;

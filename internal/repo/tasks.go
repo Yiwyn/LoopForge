@@ -19,6 +19,49 @@ func (r *TasksRepo) Tasks() []domain.Task {
 	return out
 }
 
+// TasksForProject returns only tasks whose requirement belongs to projectID.
+func (r *TasksRepo) TasksForProject(projectID string) []domain.Task {
+	projectID = strings.TrimSpace(projectID)
+	if projectID == "" {
+		return r.Tasks()
+	}
+	out := payloadList[domain.Task](r.DB, "tasks", "issue_id IN (SELECT id FROM issues WHERE project_id = ?)", projectID)
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out
+}
+
+// TasksForIssues loads tasks for a page or project of requirements in one
+// batch, newest first. It keeps requirement list requests off the full tasks
+// table when only the visible page needs task state.
+func (r *TasksRepo) TasksForIssues(issueIDs []string) []domain.Task {
+	return r.tasksForColumn("issue_id", issueIDs)
+}
+
+// TasksForRuns loads the tasks dispatched for the given run IDs in one batch,
+// newest first, for run list rows.
+func (r *TasksRepo) TasksForRuns(runIDs []string) []domain.Task {
+	return r.tasksForColumn("run_id", runIDs)
+}
+
+func (r *TasksRepo) tasksForColumn(column string, values []string) []domain.Task {
+	ids := uniqueIDs(values)
+	if len(ids) == 0 {
+		return []domain.Task{}
+	}
+	out := make([]domain.Task, 0)
+	for start := 0; start < len(ids); start += 500 {
+		batch := ids[start:min(start+500, len(ids))]
+		out = append(out, payloadList[domain.Task](r.DB, "tasks", column+" IN ?", batch)...)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	return out
+}
+
 func (r *TasksRepo) Task(id string) (domain.Task, bool) {
 	return payloadOne[domain.Task](r.DB, "tasks", id)
 }
