@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -84,6 +85,55 @@ func (r *IssuesRepo) IssueAnalyticsViews() []domain.Issue {
 	if len(out) == 0 {
 		return nil
 	}
+	return out
+}
+
+// IssueListContexts loads the minimal issue fields needed to label, search and
+// authorize run list rows. Full issue payloads stay on the detail endpoint.
+func (r *IssuesRepo) IssueListContexts(ids []string) []domain.Issue {
+	ids = uniqueIDs(ids)
+	if len(ids) == 0 {
+		return []domain.Issue{}
+	}
+	type contextRow struct {
+		ID             string         `gorm:"column:id"`
+		ProjectID      string         `gorm:"column:project_id"`
+		Number         int            `gorm:"column:number"`
+		Title          string         `gorm:"column:title"`
+		Source         string         `gorm:"column:source"`
+		ExternalID     string         `gorm:"column:external_id"`
+		ExternalIID    sql.NullString `gorm:"column:external_iid"`
+		AssigneeUserID *int64         `gorm:"column:assignee_user_id"`
+	}
+	out := make([]domain.Issue, 0, len(ids))
+	for start := 0; start < len(ids); start += 500 {
+		batch := ids[start:min(start+500, len(ids))]
+		var rows []contextRow
+		if err := r.DB.Table("issues").
+			Select("id, project_id, number, title, source, external_id, assignee_user_id, "+r.sqlPayloadJSONText("externalRef.externalIid")+" AS external_iid").
+			Where("id IN ?", batch).Scan(&rows).Error; err != nil {
+			continue
+		}
+		for _, row := range rows {
+			issue := domain.Issue{
+				ID: row.ID, ProjectID: row.ProjectID, Number: row.Number,
+				Title: row.Title, Source: row.Source,
+			}
+			if row.AssigneeUserID != nil {
+				issue.AssigneeUserID = *row.AssigneeUserID
+			}
+			extID := strings.TrimSpace(row.ExternalID)
+			extIID := 0
+			if row.ExternalIID.Valid {
+				extIID, _ = strconv.Atoi(strings.TrimSpace(row.ExternalIID.String))
+			}
+			if extID != "" || extIID != 0 {
+				issue.ExternalRef = &domain.ExternalRef{Source: row.Source, ExternalID: extID, ExternalIID: extIID}
+			}
+			out = append(out, issue)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
 }
 

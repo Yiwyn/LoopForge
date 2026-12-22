@@ -49,9 +49,15 @@ async function openIssueDetail(id,tab,{scrollTop=0,saved=false}={}){
     const permissions={deletionAllowed:issue.deletionAllowed,deletionRequiresForce:issue.deletionRequiresForce,deletionBlock:issue.deletionBlock,closureAllowed:issue.closureAllowed,operations:issue.operations};
     if(localIssue){Object.assign(issue,localIssue,permissions);Object.assign(localIssue,permissions)}
     const task=latestIssueTask(issue);
-    const runId=task?.runId||latestIssueRun(issue, task)?.id;
     let requirement=null;
     try{requirement=await api(`/api/issues/${encodeURIComponent(issueId)}/requirement`,{silent:true})}catch(e){}
+    // List pages no longer keep every run in memory. When the current page
+    // does not know this requirement's latest run, the detail snapshot names it.
+    let runId=task?.runId||latestIssueRun(issue, task)?.id;
+    if(!runId&&requirement){
+      const lane=(requirement.lanes||[]).find(item=>item?.latestRunId);
+      if(lane)runId=lane.latestRunId;
+    }
     let run=null;
     if(runId){
       try{run=await api(`/api/runs/${runId}`)}catch(e){}

@@ -20,33 +20,45 @@ type tasksHandlers struct {
 }
 
 func (h *tasksHandlers) tasks(c *gin.Context) {
-	h.syncTasks()
-	tasks := h.repo.Tasks()
+	projectID := strings.TrimSpace(c.Query("projectId"))
+	h.syncTasksFor(projectID)
+	var tasks []domain.Task
+	if projectID != "" {
+		tasks = h.repo.TasksForProject(projectID)
+	} else {
+		tasks = h.repo.Tasks()
+	}
 	if allowedProjects, restricted := h.visibleProjectIDSet(c.Request); restricted {
 		user, authenticated := h.requestUser(c.Request, true)
 		issueProjects := map[string]string{}
-		for _, issue := range h.repo.Issues() {
+		var issues []domain.Issue
+		if projectID != "" {
+			issues = h.repo.ProjectIssues(projectID)
+		} else {
+			issues = h.repo.Issues()
+		}
+		for _, issue := range issues {
 			issueProjects[issue.ID] = issue.ProjectID
 		}
-		var runHeaders map[string]domain.Run
+		runHeaders := map[string]domain.Run{}
 		visible := make([]domain.Task, 0, len(tasks))
 		for _, task := range tasks {
-			projectID := issueProjects[task.IssueID]
-			if projectID != "" {
-				if !allowedProjects[projectID] {
+			taskProjectID := issueProjects[task.IssueID]
+			if taskProjectID != "" {
+				if !allowedProjects[taskProjectID] {
 					continue
 				}
 			} else if task.RunID != "" {
-				if runHeaders == nil {
-					runHeaders = map[string]domain.Run{}
-					if runs, err := h.repo.RunSummariesFor(domain.AnalyticsFilter{}, ""); err == nil {
-						for _, run := range runs {
-							runHeaders[run.ID] = run
-						}
-					}
-				}
 				run, ok := runHeaders[task.RunID]
-				if !ok || run.ID == "" {
+				if !ok {
+					loaded, err := h.repo.RunHeader(task.RunID)
+					if err != nil {
+						loaded = domain.Run{}
+					}
+					run = loaded
+					runHeaders[task.RunID] = run
+				}
+				if run.ID == "" {
 					continue
 				}
 				if rp := domain.RunProjectID(run, ""); rp != "" {
@@ -130,6 +142,13 @@ func (h *tasksHandlers) settleIssueTasks(issueID string) {
 
 // syncTasks 由 issues/tasks 两个领域共同触发，2 秒内只跑一轮。
 func (h *tasksHandlers) syncTasks() {
+	h.syncTasksFor("")
+}
+
+// syncTasksFor reconciles only one project's tasks (or all tasks when empty)
+// and loads compact columns; full task payloads are fetched only for rows that
+// actually change status.
+func (h *tasksHandlers) syncTasksFor(projectID string) {
 	h.syncTasksMu.Lock()
 	defer h.syncTasksMu.Unlock()
 	if time.Since(h.syncTasksAt) < 2*time.Second {
@@ -137,9 +156,15 @@ func (h *tasksHandlers) syncTasks() {
 	}
 	h.syncTasksAt = time.Now()
 
-	statuses := h.repo.RunStatuses()
-	activeRuns := h.repo.RunsWithActiveNodes()
-	tasks := h.repo.Tasks()
+	tasks := h.repo.TaskSyncHeaders(projectID)
+	runIDs := make([]string, 0, len(tasks))
+	for _, task := range tasks {
+		if strings.TrimSpace(task.RunID) != "" {
+			runIDs = append(runIDs, task.RunID)
+		}
+	}
+	statuses := h.repo.RunStatusesFor(runIDs)
+	activeRuns := h.repo.RunsWithActiveNodesFor(runIDs)
 	for i, task := range tasks {
 		runStatus, ok := statuses[task.RunID]
 		if !ok {
@@ -149,7 +174,11 @@ func (h *tasksHandlers) syncTasks() {
 			// run that can never appear.  A non-empty missing RunID is terminal;
 			// converge active task states so the issue can be dispatched again.
 			if strings.TrimSpace(task.RunID) != "" && (task.Status == "queued" || task.Status == "dispatched" || task.Status == "running") {
-				_ = h.repo.UpdateTaskStatus(task, "cancelled")
+				full, found := h.repo.Task(task.ID)
+				if !found {
+					full = task
+				}
+				_ = h.repo.UpdateTaskStatus(full, "cancelled")
 				tasks[i].Status = "cancelled"
 			}
 			continue
@@ -161,10 +190,14 @@ func (h *tasksHandlers) syncTasks() {
 		if status == "" || status == task.Status {
 			continue
 		}
-		_ = h.repo.UpdateTaskStatus(task, status)
+		full, found := h.repo.Task(task.ID)
+		if !found {
+			full = task
+		}
+		_ = h.repo.UpdateTaskStatus(full, status)
 		tasks[i].Status = status
 	}
-	h.syncIssuesToLatestTask(latestTaskByIssue(tasks))
+	h.syncIssuesToLatestTaskInProject(latestTaskByIssue(tasks), projectID)
 }
 
 // latestTaskByIssue picks each issue's newest task: the later CreatedAt wins,
@@ -186,7 +219,11 @@ func latestTaskByIssue(tasks []domain.Task) map[string]domain.Task {
 // syncIssuesToLatestTask points every issue at its latest task and derives the
 // issue status from it, patching only issues whose linkage or status changed.
 func (h *tasksHandlers) syncIssuesToLatestTask(latest map[string]domain.Task) {
-	for _, issue := range h.repo.Issues() {
+	h.syncIssuesToLatestTaskInProject(latest, "")
+}
+
+func (h *tasksHandlers) syncIssuesToLatestTaskInProject(latest map[string]domain.Task, projectID string) {
+	for _, issue := range h.repo.IssueSyncRows(projectID) {
 		task, ok := latest[issue.ID]
 		if !ok {
 			continue

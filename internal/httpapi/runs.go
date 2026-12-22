@@ -122,6 +122,10 @@ func (h *runsHandlers) workflowMetrics(c *gin.Context) {
 func (h *runsHandlers) runs(c *gin.Context) {
 	r := c.Request
 	if r.Method == http.MethodGet {
+		if _, ok := c.GetQuery("limit"); ok {
+			h.listRunsPage(c)
+			return
+		}
 		filter := domain.AnalyticsFilter{ProjectID: c.Query("projectId")}
 		if c.Query("responsible") == "me" {
 			user, ok := h.requestUser(r, true)
@@ -141,7 +145,13 @@ func (h *runsHandlers) runs(c *gin.Context) {
 		var issueProjects map[string]string
 		if restricted {
 			issueProjects = map[string]string{}
-			for _, issue := range h.repo.Issues() {
+			var issues []domain.Issue
+			if projectID := strings.TrimSpace(filter.ProjectID); projectID != "" {
+				issues = h.repo.ProjectIssues(projectID)
+			} else {
+				issues = h.repo.Issues()
+			}
+			for _, issue := range issues {
 				issueProjects[issue.ID] = issue.ProjectID
 			}
 		}

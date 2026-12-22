@@ -20,17 +20,22 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const (
-	issueListMaxLimit     = 200
-	issueListDefaultLimit = 50
-)
+const issueListDefaultLimit = 50
 
 type issueListPage struct {
-	Items   []issueDeletionView `json:"items"`
-	Total   int                 `json:"total"`
-	Offset  int                 `json:"offset"`
-	Limit   int                 `json:"limit"`
-	HasMore bool                `json:"hasMore"`
+	Items []issueDeletionView `json:"items"`
+	Tasks []domain.Task       `json:"tasks,omitempty"`
+	Runs  []domain.Run        `json:"runs,omitempty"`
+	// Related carries parent/child/prerequisite rows referenced by page items
+	// so relation labels and prerequisite checks stay correct across pages.
+	Related []domain.Issue `json:"related,omitempty"`
+	// Stats is computed from the same list context so the requirement page does
+	// not run a second full summary pass just to refresh its counters.
+	Stats   *issueStats `json:"stats,omitempty"`
+	Total   int         `json:"total"`
+	Offset  int         `json:"offset"`
+	Limit   int         `json:"limit"`
+	HasMore bool        `json:"hasMore"`
 }
 
 // issuesHandlers 依赖 tasks（列表/详情触发任务状态同步）与 stream（发起 clarify）。
@@ -156,9 +161,45 @@ func (h issuesHandlers) applyTAPDImportRepositories(issue *domain.Issue, previou
 func (h issuesHandlers) issues(c *gin.Context) {
 	r := c.Request
 	if r.Method == http.MethodGet {
-		h.tasks.syncTasks()
-		items := filterIssues(h.repo.Issues(), issueListQuery{
-			ProjectID: strings.TrimSpace(c.Query("projectId")),
+		projectID := strings.TrimSpace(c.Query("projectId"))
+		h.tasks.syncTasksFor(projectID)
+		if _, ok := c.GetQuery("limit"); ok {
+			window, ok := parseListWindow(c, issueListDefaultLimit)
+			if !ok {
+				return
+			}
+			limit, offset := window.Limit, window.Offset
+			// Only requirement search reads the description; ordinary list pages
+			// stay on the lighter projection without body/audit payloads.
+			all := h.repo.IssueSyncRows(projectID)
+			if strings.TrimSpace(c.Query("q")) != "" {
+				all = h.repo.IssueListRows(projectID)
+			}
+			if allowedProjects, restricted := h.visibleProjectIDSet(r); restricted {
+				visible := make([]domain.Issue, 0, len(all))
+				for _, item := range all {
+					if item.ProjectID == "" || allowedProjects[item.ProjectID] {
+						visible = append(visible, item)
+					}
+				}
+				all = visible
+			}
+			page, err := h.listIssuePage(c, all, limit, offset)
+			if err != nil {
+				respond(c, err)
+				return
+			}
+			c.JSON(200, page)
+			return
+		}
+		var all []domain.Issue
+		if projectID != "" {
+			all = h.repo.ProjectIssues(projectID)
+		} else {
+			all = h.repo.Issues()
+		}
+		items := filterIssues(all, issueListQuery{
+			ProjectID: projectID,
 			Status:    strings.TrimSpace(c.Query("status")),
 			Source:    strings.TrimSpace(c.Query("source")),
 			Q:         strings.TrimSpace(c.Query("q")),
@@ -182,52 +223,12 @@ func (h issuesHandlers) issues(c *gin.Context) {
 			}
 			items[index].Operations = operations
 		}
-		if _, ok := c.GetQuery("limit"); !ok {
-			views, err := h.issueDeletionViews(items)
-			if err != nil {
-				respond(c, err)
-				return
-			}
-			c.JSON(200, views)
-			return
-		}
-		limit, err := parseIssueListInt(c.Query("limit"), issueListDefaultLimit)
-		if err != nil {
-			c.JSON(400, gin.H{"error": "limit 必须是整数"})
-			return
-		}
-		if limit < 1 {
-			limit = issueListDefaultLimit
-		}
-		if limit > issueListMaxLimit {
-			limit = issueListMaxLimit
-		}
-		offset := 0
-		if raw, exists := c.GetQuery("offset"); exists && strings.TrimSpace(raw) != "" {
-			offset, err = parseIssueListInt(raw, 0)
-			if err != nil || offset < 0 {
-				c.JSON(400, gin.H{"error": "offset 必须是非负整数"})
-				return
-			}
-		}
-		total := len(items)
-		if offset > total {
-			offset = total
-		}
-		end := offset + limit
-		if end > total {
-			end = total
-		}
-		page := items[offset:end]
-		if page == nil {
-			page = []domain.Issue{}
-		}
-		views, err := h.issueDeletionViews(page)
+		views, err := h.issueDeletionViews(items)
 		if err != nil {
 			respond(c, err)
 			return
 		}
-		c.JSON(200, issueListPage{Items: views, Total: total, Offset: offset, Limit: limit, HasMore: end < total})
+		c.JSON(200, views)
 		return
 	}
 	if r.Method == http.MethodPut || r.Method == http.MethodPost {
@@ -974,14 +975,6 @@ func csvContainsFold(csv, value string) bool {
 		}
 	}
 	return false
-}
-
-func parseIssueListInt(raw string, defaultVal int) (int, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return defaultVal, nil
-	}
-	return strconv.Atoi(raw)
 }
 
 func keepExistingTrackerBinding(v *domain.Issue, existing domain.Issue) {

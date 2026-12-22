@@ -1,8 +1,12 @@
 function setIssueView(view, rerender=true){
+  const previous=state.issueView;
   state.issueView=view==='kanban'?'kanban':'table';
   localStorage.setItem('agentflow.issueView',state.issueView);
   $$('[data-issue-view]').forEach(b=>b.classList.toggle('active',b.dataset.issueView===state.issueView));
-  if(rerender&&state.data)renderIssues();
+  if(rerender&&state.data){
+    renderIssues();
+    if(previous!==state.issueView&&state.issueListPage?.active&&typeof refreshServerPagedIssues==='function')refreshServerPagedIssues();
+  }
 }
 
 function enhanceIssueFilters(){
@@ -33,6 +37,7 @@ function restoreIssueListSettings(snapshot){
     window.enhanceSelect?.(select)?.refresh?.();
   }
   renderIssues();
+  if(typeof refreshServerPagedIssues==='function')refreshServerPagedIssues();
 }
 function clearIssueListFilters(){
   restoreIssueListSettings({
@@ -118,12 +123,24 @@ function renderIssueAssigneeFilter(projectIssues=[]){
       userMap.set(key, u?userDisplay(u):lfT(`用户 ${key}`,`User ${key}`));
     });
   });
+  const stats=state.issueStats;
+  const serverCounts=state.issueListPage?.active&&stats&&typeof stats.requirements==='number'&&(!state.projectFilter||stats.projectId===state.projectFilter)&&stats.assignees&&typeof stats.assignees==='object'?stats.assignees:null;
+  if(serverCounts){
+    Object.keys(serverCounts).forEach(id=>{
+      if(userMap.has(id))return;
+      const u=userById(id);
+      if(u){userMap.set(id,userDisplay(u));return}
+      const a=(state.data.agents||[]).find(x=>String(x.id)===id);
+      userMap.set(id,a?.name?`Agent: ${a.name}`:`Agent: ${id}`);
+    });
+  }
   const owns=(i,id)=>String(i.assigneeUserId)===id||String(i.assigneeId)===id||(i.sopBindings||[]).some(b=>String(b.assigneeUserId)===id);
   const meta=n=>n?` data-meta="${n} 条"`:'';
-  const unassigned=projectIssues.filter(i=>!i.assigneeUserId&&!i.assigneeId&&!(i.sopBindings||[]).some(b=>b.assigneeUserId)).length;
+  const unassigned=serverCounts?Number(stats.unassigned||0):projectIssues.filter(i=>!i.assigneeUserId&&!i.assigneeId&&!(i.sopBindings||[]).some(b=>b.assigneeUserId)).length;
   let html=`<option value="">全部责任人</option><option value="unassigned"${meta(unassigned)}${current==='unassigned'?' selected':''}>未指定责任人</option>`;
   for(const [id, label] of userMap.entries()){
-    html+=`<option value="${escapeHTML(id)}"${meta(projectIssues.filter(i=>owns(i,id)).length)}${current===id?' selected':''} data-i18n-skip>${escapeHTML(label)}</option>`;
+    const count=serverCounts?Number(serverCounts[id]||0):projectIssues.filter(i=>owns(i,id)).length;
+    html+=`<option value="${escapeHTML(id)}"${meta(count)}${current===id?' selected':''} data-i18n-skip>${escapeHTML(label)}</option>`;
   }
   sel.innerHTML=html;
   sel.value=current;
@@ -157,6 +174,9 @@ function issueMatchesQuery(issue,project,query){
 }
 
 function filteredIssues(){
+  // Server-paged rows are already filtered and ordered by the API; trust the
+  // page instead of re-running a second, potentially drifting client model.
+  if(state.issueListPage?.active)return [...(state.data.issues||[])];
   const projects=state.data.projects||[];
   const accessibleProjectIds=new Set(projects.map(p=>p.id));
   let issues=state.projectFilter
@@ -301,7 +321,11 @@ function renderIssues(){
   const statusSel=$('#issueStatusFilter');if(statusSel&&statusSel.value!==state.issueStatusFilter)statusSel.value=state.issueStatusFilter||'';
   const issues=filteredIssues();
   syncIssueSelection(issues);
-  const paged=state.issueView==='kanban'?null:paginateList('issues',issues);
+  const serverPage=state.issueListPage?.active?state.issueListPage:null;
+  const paged=state.issueView==='kanban'?null:(serverPage?{
+    key:'issues',page:serverPage.page,pages:serverPage.pages,size:serverPage.limit,
+    start:serverPage.offset,end:serverPage.offset+issues.length,total:serverPage.total,items:issues
+  }:paginateList('issues',issues));
   const visibleIssues=paged?paged.items:issues;
   renderIssueBulkActions(visibleIssues);
   $$('[data-issue-view]').forEach(b=>b.classList.toggle('active',b.dataset.issueView===state.issueView));
@@ -340,13 +364,14 @@ function watchClarifyingIssues(){
 
 function issueKanbanCard(i){
   const {project:p,run,workflow:w}=issueExecution(i);
-  const stage=issueCurrentStage(i);
-  const progress=issueListProgress(i,run,w);
+  const s=issueServerSummary(i);
+  const stage=issueDisplayStage(i);
+  const progress=issueDisplayProgress(i,run,w);
   const key=issueKeyLabel(i);
-  const convo=conversationIssueProgress(i,run);
+  const convo=issueDisplayConversationProgress(i,s,run);
   // 对话工作区在会话删除后会被取消，那不是失败。
-  const isFailed=!conversationWorkspaceIssue(i,run)&&Boolean(run&&(['failed','cancelled'].includes(run.status)||issueHasFailedNode(run)));
-  const needsConfirm=clarificationNeedsConfirm(i);
+  const isFailed=issueDisplayFailed(i,run);
+  const needsConfirm=issueDisplayNeedsConfirm(i);
   const cardTone=needsConfirm?' needs-confirm':(isFailed?' needs-attention':'');
   return `<article class="kanban-card${cardTone}" draggable="${issueProjectWritable(i.projectId)}" data-id="${escapeHTML(i.id)}">
     <div class="kanban-card-top"><b>${escapeHTML(key)}</b>${issueSelectionCheckbox(i)}</div>
@@ -539,15 +564,50 @@ function issueRelationChips(i){
     const done=children.filter(c=>issueStatusCompleted(c)||c.status==='cancelled').length;
     chips.push(`<span class="issue-title-tag issue-relation-tag tone-accent" title="${escapeHTML(lfT('父需求：子需求全部完成后才能做集成验收','Parent: integration acceptance starts once every child finishes'))}">${escapeHTML(lfT(`子需求 ${done}/${children.length}`,`Children ${done}/${children.length}`))}</span>`);
   }
-  const parent=i.parentId&&(state.data.issues||[]).find(x=>x.id===i.parentId&&x.projectId===i.projectId);
+  const parent=i.parentId&&issueLookupPool().find(x=>x.id===i.parentId&&x.projectId===i.projectId);
   if(parent)chips.push(`<span class="issue-title-tag issue-relation-tag tone-neutral" title="${escapeHTML(lfT('父需求：','Parent: ')+(parent.title||''))}">${escapeHTML(lfT(`属于 ${issueKeyLabel(parent)}`,`Part of ${issueKeyLabel(parent)}`))}</span>`);
-  const deps=(i.dependsOn||[]).filter(id=>(state.data.issues||[]).some(x=>x.id===id));
+  const deps=(i.dependsOn||[]).filter(id=>issueLookupPool().some(x=>x.id===id));
   if(deps.length){
     const unmet=issueUnmetPrerequisites(i).filter(p=>p.relation==='dependency').length;
     chips.push(`<span class="issue-title-tag issue-relation-tag tone-${unmet?'warn':'neutral'}" title="${escapeHTML(unmet?issuePrerequisiteBlockReason(i):lfT('前置需求均已完成','All prerequisites finished'))}">${escapeHTML(lfT(`前置 ${deps.length-unmet}/${deps.length}`,`Prerequisites ${deps.length-unmet}/${deps.length}`))}</span>`);
   }
   return chips.length?`<span class="issue-relation-tags">${chips.join('')}</span>`:'';
 }
+function issueServerSummary(i){return i?.summary&&typeof i.summary==='object'?i.summary:null}
+function issueDisplayStage(i){
+  const s=issueServerSummary(i);
+  if(s&&s.stageKey)return{key:s.stageKey,label:s.stageLabel||s.stageKey,hint:s.stageHint||''};
+  return issueCurrentStage(i);
+}
+function issueDisplayHealth(i){
+  const s=issueServerSummary(i);
+  return s?.health||issueRunHealth(i);
+}
+function issueDisplayProgress(i,run,w){
+  const s=issueServerSummary(i);
+  if(s?.progress&&typeof s.progress.pct==='number')return{done:Number(s.progress.done)||0,total:Number(s.progress.total)||0,pct:Number(s.progress.pct)||0};
+  return issueListProgress(i,run,w);
+}
+function issueDisplayConversation(i,run){
+  const s=issueServerSummary(i);
+  return s&&typeof s.conversation==='boolean'?s.conversation:conversationWorkspaceIssue(i,run);
+}
+function issueDisplayFailed(i,run){
+  const s=issueServerSummary(i);
+  if(s&&typeof s.failed==='boolean')return s.failed;
+  return !conversationWorkspaceIssue(i,run)&&Boolean(run&&(['failed','cancelled'].includes(run.status)||issueHasFailedNode(run)));
+}
+function issueDisplayNeedsConfirm(i){
+  const s=issueServerSummary(i);
+  return s&&typeof s.needsConfirm==='boolean'?s.needsConfirm:clarificationNeedsConfirm(i);
+}
+function issueDisplayConversationProgress(i,s,run){
+  const convo=s&&typeof s.conversation==='boolean'?s.conversation:conversationWorkspaceIssue(i,run);
+  if(!convo||issueManuallyClosed(i)||issueTrackerClosed(i)||deliveryLocked(i))return null;
+  const stage=conversationIssueStage(i);
+  return{text:stage.short,width:stage.width,title:stage.hint,done:stage.key==='closed'&&!stage.ended,ended:!!stage.ended};
+}
+
 function issueListProgress(i,run,w){
   const raw=run?runProgress(run):{done:0,total:w?.nodes?.length||0,pct:0};
   const forgedClose=deliveryLocked(i)&&String(i?.deliveryMrState||'').toLowerCase()==='closed'&&!deliveryMRLinked(i);
@@ -558,12 +618,13 @@ function issueListProgress(i,run,w){
   return raw;
 }
 function issueRow(i){
-  const {project:p,run,workflow:w}=issueExecution(i),boundRepos=(state.data.repositories||[]).filter(x=>(i.repositoryIds||[]).includes(x.id)||x.id===i.repositoryId||(!((i.repositoryIds||[]).length||i.repositoryId)&&x.id===p?.defaultRepositoryId)),issueRepos=[boundRepos.find(x=>x.id===i.repositoryId),...boundRepos.filter(x=>x.id!==i.repositoryId)].filter(Boolean),repo=issueRepos[0],repoLabel=issueRepos.length>1?lfT(`${repo?.name||'未绑定'} 等${issueRepos.length}个`,`${repo?.name||'Unbound'} +${issueRepos.length-1}`):repo?.name||'未绑定',health=issueRunHealth(i),stage=issueCurrentStage(i),progress=issueListProgress(i,run,w);
+  const {project:p,run,workflow:w}=issueExecution(i),boundRepos=(state.data.repositories||[]).filter(x=>(i.repositoryIds||[]).includes(x.id)||x.id===i.repositoryId||(!((i.repositoryIds||[]).length||i.repositoryId)&&x.id===p?.defaultRepositoryId)),issueRepos=[boundRepos.find(x=>x.id===i.repositoryId),...boundRepos.filter(x=>x.id!==i.repositoryId)].filter(Boolean),repo=issueRepos[0],repoLabel=issueRepos.length>1?lfT(`${repo?.name||'未绑定'} 等${issueRepos.length}个`,`${repo?.name||'Unbound'} +${issueRepos.length-1}`):repo?.name||'未绑定',health=issueDisplayHealth(i),stage=issueDisplayStage(i),progress=issueDisplayProgress(i,run,w);
+  const s=issueServerSummary(i);
   const sop=issueSOPLabel(i);
   const laneDots=issueLaneDots(i);
-  const convo=conversationIssueProgress(i,run);
-  const isFailed=!conversationWorkspaceIssue(i,run)&&Boolean(run&&(['failed','cancelled'].includes(run.status)||issueHasFailedNode(run)));
-  const needsConfirm=clarificationNeedsConfirm(i);
+  const convo=issueDisplayConversationProgress(i,s,run);
+  const isFailed=issueDisplayFailed(i,run);
+  const needsConfirm=issueDisplayNeedsConfirm(i);
   let progressText=`${progress.pct}%`;
   let progressCls='';
   let progressTitle=`${progress.done}/${progress.total||0} 节点`;
@@ -613,28 +674,115 @@ function invalidateIssueSnapshots(){
   issueSnapshotApplied=++issueSnapshotIssued;
   if(refreshIssuesPending)refreshIssues();
 }
-let refreshIssuesPending=null,refreshIssuesQueued=null;
-function refreshIssues(){
+const ISSUE_LIST_KANBAN_LIMIT=200;
+function issueListServerPage(){
+  const page=state.issueView==='kanban'?1:Math.max(1,Number(state.listPages?.issues||1)||1);
+  const limit=state.issueView==='kanban'?ISSUE_LIST_KANBAN_LIMIT:listPageSize('issues');
+  return {page,limit,offset:(page-1)*limit};
+}
+function issueListRequestQuery(scopedProject){
+  const {page,limit,offset}=issueListServerPage();
+  const params=[];
+  if(scopedProject)params.push('projectId='+encodeURIComponent(scopedProject));
+  params.push('limit='+limit,'offset='+offset);
+  if(state.sourceFilter)params.push('source='+encodeURIComponent(state.sourceFilter));
+  if(state.issueStatusFilter)params.push('statusBucket='+encodeURIComponent(state.issueStatusFilter));
+  if(state.issueAssigneeFilter)params.push('assignee='+encodeURIComponent(state.issueAssigneeFilter));
+  if(state.issueRunFilter)params.push('run='+encodeURIComponent(state.issueRunFilter));
+  if(state.issueQuery)params.push('q='+encodeURIComponent(state.issueQuery));
+  return {page,limit,offset,query:'?'+params.join('&')};
+}
+function refreshServerPagedIssues(){
+  if(!state.issueListPage?.active||typeof refreshIssues!=='function'||activeViewName()!=='issues')return;
+  if(state.issueView==='kanban')resetListPage('issues');
+  refreshIssues();
+}
+function applyIssueStats(stats,scopedProject){
+  if(!stats||typeof stats.requirements!=='number')return false;
+  if(scopedProject&&stats.projectId&&stats.projectId!==scopedProject)return false;
+  state.issueStats=stats;
+  if(stats.projects&&typeof stats.projects==='object')state.projectIssueStats=stats.projects;
+  return true;
+}
+async function refreshProjectIssueStats(){
+  try{
+    const stats=await api('/api/issue-stats?allProjects=1',{silent:true});
+    if(stats&&typeof stats.requirements==='number'){
+      if(stats.projects&&typeof stats.projects==='object')state.projectIssueStats=stats.projects;
+      if(!state.projectFilter)state.issueStats=stats;
+    }
+    return stats;
+  }catch{return null}
+}
+let refreshIssuesPending=null,refreshIssuesQueued=null,refreshIssuesQueuedOptions=null;
+function refreshIssues(options={}){
   // Callers refresh right after changing requirements; a read already in
   // flight may predate that change, so one more read follows it.
-  if(refreshIssuesPending)return refreshIssuesQueued||=refreshIssuesPending.then(()=>{refreshIssuesQueued=null;return refreshIssues()});
+  if(refreshIssuesPending){
+    refreshIssuesQueuedOptions=options;
+    return refreshIssuesQueued||=refreshIssuesPending.then(()=>{
+      refreshIssuesQueued=null;
+      const nextOptions=refreshIssuesQueuedOptions;
+      refreshIssuesQueuedOptions=null;
+      return refreshIssues(nextOptions);
+    });
+  }
   const opt={silent:true};
+  // The requirement list only renders the active project; load only its page
+  // and compact row state instead of every project's issues, tasks and runs.
+  // Views that aggregate all projects (project cards, the command palette)
+  // still ask for the full snapshot explicitly.
+  const allProjects=Boolean(options.allProjects)||(typeof activeViewName==='function'&&activeViewName()==='projects');
+  const scopedProject=allProjects?'':(state.projectFilter||'');
+  const request=allProjects?null:issueListRequestQuery(scopedProject);
+  const legacyQuery=scopedProject?`?projectId=${encodeURIComponent(scopedProject)}`:'';
+  const statsQuery=scopedProject?`?projectId=${encodeURIComponent(scopedProject)}`:'?allProjects=1';
   state.issueSnapshotError='';
   const ticket=issueSnapshotTicket();
-  refreshIssuesPending=Promise.all([api('/api/issues',opt),api('/api/tasks',opt),api('/api/runs',opt)])
-    .then(results=>{
-      const [issues,tasks,runs]=results.map(result=>result===null?[]:result);
+  const sameScope=()=>allProjects||((state.projectFilter||'')===scopedProject&&issueListRequestQuery(scopedProject).query===request.query);
+  refreshIssuesPending=(async()=>{
+    let issues,tasks,runs,pageMeta=null,relatedIssues=[],statsPayload=null;
+    if(allProjects){
+      const [allIssues,allTasks,allRuns]=await Promise.all([api('/api/issues',opt),api('/api/tasks',opt),api('/api/runs',opt)]);
+      issues=allIssues===null?[]:allIssues;tasks=allTasks===null?[]:allTasks;runs=allRuns===null?[]:allRuns;
       if(![issues,tasks,runs].every(Array.isArray))throw new Error(lfT('需求数据格式无效','Invalid requirement data'));
-      if(!applyIssueSnapshot(ticket,{issues,tasks,runs}))return;
-      updateApprovalBadge();
-      refreshOpenIssue(issues,runs,opt);
-    })
-    .catch(error=>{
-      if(ticket<issueSnapshotApplied)return;
-      state.issueSnapshotError=error.message||lfT('无法加载需求','Could not load requirements');
-      if(activeViewName()!=='issues')toast(state.issueSnapshotError,'err');
-    })
-    .finally(()=>{refreshIssuesPending=null;renderIssues()});
+    }else{
+      const payload=await api('/api/issues'+request.query,opt);
+      if(payload===null||Array.isArray(payload)){
+        // Older servers (and test mocks) return the legacy full array; keep
+        // loading the companion snapshots only in this fallback path.
+        issues=payload===null?[]:payload;
+        const legacy=await Promise.all([
+          api('/api/tasks'+legacyQuery,opt),
+          api('/api/runs'+legacyQuery,opt),
+          api('/api/issue-stats'+statsQuery,opt).catch(()=>null),
+        ]);
+        tasks=legacy[0]===null?[]:legacy[0];runs=legacy[1]===null?[]:legacy[1];statsPayload=legacy[2];
+        if(![tasks,runs].every(Array.isArray))throw new Error(lfT('需求数据格式无效','Invalid requirement data'));
+      }else if(payload&&Array.isArray(payload.items)){
+        issues=payload.items;
+        tasks=Array.isArray(payload.tasks)?payload.tasks:[];
+        runs=Array.isArray(payload.runs)?payload.runs:[];
+        relatedIssues=Array.isArray(payload.related)?payload.related:[];
+        pageMeta=serverListPageMeta(payload,request,scopedProject);
+        statsPayload=payload.stats||null;
+        if(!statsPayload)statsPayload=await api('/api/issue-stats'+statsQuery,opt).catch(()=>null);
+      }else{
+        throw new Error(lfT('需求数据格式无效','Invalid requirement data'));
+      }
+    }
+    if(!sameScope()||ticket<issueSnapshotApplied)return;
+    if(!allProjects)applyIssueStats(statsPayload,scopedProject);
+    state.issueListPage=pageMeta;
+    if(pageMeta&&state.listPages)state.listPages.issues=pageMeta.page;
+    state.issueRelatedIssues=relatedIssues;
+    if(!applyIssueSnapshot(ticket,{issues,tasks,runs}))return;updateApprovalBadge();
+    refreshOpenIssue(issues,runs,opt);
+  })().catch(error=>{
+    if(!sameScope()||ticket<issueSnapshotApplied)return;
+    state.issueSnapshotError=error.message||lfT('无法加载需求','Could not load requirements');
+    if(activeViewName()!=='issues')toast(state.issueSnapshotError,'err');
+  }).finally(()=>{refreshIssuesPending=null;renderIssues()});
   if(activeViewName()==='issues')renderIssues();
   return refreshIssuesPending;
 }

@@ -449,6 +449,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.DELETE("/api/repositories", api.catalog.repositories)
 	g.GET("/api/repositories/:id", api.catalog.repository)
 	g.GET("/api/issues", api.issues.issues)
+	g.GET("/api/issue-stats", api.issues.issueStats)
 	g.PUT("/api/issues", api.issues.issues)
 	g.POST("/api/issues", api.issues.issues)
 	g.POST("/api/issues/import-tapd", api.issues.importTAPD)
@@ -620,6 +621,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 
 	// --- runs ---
 	g.GET("/api/runs", api.runs.runs)
+	g.GET("/api/run-stats", api.runs.runStats)
 	g.POST("/api/runs", api.runs.runs)
 	g.POST("/api/runs/preflight", api.runs.runs)
 	g.GET("/api/runs/:id", api.runs.run)

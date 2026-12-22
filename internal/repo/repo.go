@@ -58,14 +58,20 @@ func (d *deps) sqlPayloadJSONText(path string) string {
 	return "json_extract(payload, '$." + path + "')"
 }
 
+// sqlColumnJSONText extracts text at a literal JSON path from an arbitrary
+// column expression. path must be a code constant, never user input.
+func (d *deps) sqlColumnJSONText(column, path string) string {
+	if d.isMySQL() {
+		return "JSON_UNQUOTE(JSON_EXTRACT(" + column + ", '$." + path + "'))"
+	}
+	return "json_extract(" + column + ", '$." + path + "')"
+}
+
 // sqlExecutionContextJSONText is the execution_context-column counterpart of
 // sqlPayloadJSONText. path is the JSON path below "$." and must be a code
 // constant, never user input.
 func (d *deps) sqlExecutionContextJSONText(path string) string {
-	if d.isMySQL() {
-		return "JSON_UNQUOTE(JSON_EXTRACT(execution_context, '$." + path + "'))"
-	}
-	return "json_extract(execution_context, '$." + path + "')"
+	return d.sqlColumnJSONText("execution_context", path)
 }
 
 // locking returns the query with a row-lock clause on MySQL. sqlite serializes

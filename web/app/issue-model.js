@@ -474,13 +474,22 @@ function issueExecutionBlocked(i){
 // requirements it lists in dependsOn, and a parent for its children. A
 // cancelled child left the parent's scope; a deleted prerequisite no longer blocks.
 function issueStatusCompleted(i){return ['done','closed','completed'].includes(String(i?.status||'').trim().toLowerCase())}
+// Paginated lists carry only the relation rows referenced by the current page
+// in state.issueRelatedIssues; merge them with the page for relation lookups.
+function issueLookupPool(){
+  const byID=new Map();
+  for(const item of [...(state.data.issues||[]),...(state.issueRelatedIssues||[])]){
+    if(item?.id&&!byID.has(item.id))byID.set(item.id,item);
+  }
+  return [...byID.values()];
+}
 function issueChildren(issue){
   if(!issue?.id)return[];
-  return (state.data.issues||[]).filter(x=>x.id!==issue.id&&x.projectId===issue.projectId&&x.parentId===issue.id).sort((a,b)=>(a.number||0)-(b.number||0));
+  return issueLookupPool().filter(x=>x.id!==issue.id&&x.projectId===issue.projectId&&x.parentId===issue.id).sort((a,b)=>(a.number||0)-(b.number||0));
 }
 function issueUnmetPrerequisites(issue){
   if(!issue?.id)return[];
-  const byId=new Map((state.data.issues||[]).filter(x=>x.projectId===issue.projectId).map(x=>[x.id,x]));
+  const byId=new Map(issueLookupPool().filter(x=>x.projectId===issue.projectId).map(x=>[x.id,x]));
   const deps=(issue.dependsOn||[]).map(id=>byId.get(id)).filter(dep=>dep&&dep.id!==issue.id&&!issueStatusCompleted(dep)).map(dep=>({issue:dep,relation:'dependency'}));
   const children=issueChildren(issue).filter(child=>!issueStatusCompleted(child)&&child.status!=='cancelled').map(child=>({issue:child,relation:'child'}));
   return [...deps,...children];
@@ -549,7 +558,7 @@ function setIssueRunFilter(value,toggle=true){
   const sel=$('#issueRunFilter');if(sel)sel.value=next;
   if(next==='attention'&&state.issueView==='kanban')setIssueView('table',false);
   if(!$('#issuesView')?.classList.contains('active'))switchView('issues');
-  else renderIssues();
+  else{renderIssues();if(typeof refreshServerPagedIssues==='function')refreshServerPagedIssues()}
 }
 let issueMenuPopover=null,issueMenuTrigger=null;
 function ensureIssueMenuPopover(){

@@ -2240,6 +2240,21 @@ paths:
           required: false
           schema: {type: string}
           description: Filter by source (local, gongfeng, tapd). Comma-separated values are OR-matched.
+        - name: statusBucket
+          in: query
+          required: false
+          schema: {type: string}
+          description: Filter by derived requirement status bucket (backlog, todo, in_progress, in_review, done, closed, blocked, cancelled).
+        - name: assignee
+          in: query
+          required: false
+          schema: {type: string}
+          description: Filter by assignee user ID, agent ID, or unassigned.
+        - name: run
+          in: query
+          required: false
+          schema: {type: string}
+          description: Filter by run state (mr, attention, active, or a health value).
         - name: q
           in: query
           required: false
@@ -2249,7 +2264,7 @@ paths:
           in: query
           required: false
           schema: {type: integer, minimum: 1, maximum: 200}
-          description: When omitted, the response is Issue[]. When set, the response is a page object and limit is capped at 200.
+          description: When omitted, the response is Issue[]. When set, the response is a page object with embedded stats (same context as the list), filtered and ordered in SQL-backed repository queries, and limit is capped at 200.
         - name: offset
           in: query
           required: false
@@ -2291,6 +2306,31 @@ paths:
           $ref: "#/components/responses/Issue"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/issue-stats:
+    get:
+      tags: [Issues]
+      operationId: getIssueStats
+      summary: Project requirement counts, run totals and pending approvals
+      parameters:
+        - name: projectId
+          in: query
+          required: false
+          schema: {type: string}
+          description: When set, restrict statistics to this project.
+        - name: allProjects
+          in: query
+          required: false
+          schema: {type: boolean}
+          description: When true, include per-project statistics in the projects map.
+      responses:
+        "200":
+          description: Requirement statistics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IssueStats"
         "401":
           $ref: "#/components/responses/Unauthorized"
   /api/issues/import-tapd:
@@ -2652,6 +2692,12 @@ paths:
     get:
       tags: [Tasks]
       operationId: listTasks
+      parameters:
+        - name: projectId
+          in: query
+          required: false
+          schema: {type: string}
+          description: When set, only tasks whose requirement belongs to this project are returned.
       responses:
         "200":
           description: Task list
@@ -3545,9 +3591,52 @@ paths:
     get:
       tags: [Runs]
       operationId: listRuns
+      parameters:
+        - name: projectId
+          in: query
+          required: false
+          schema: {type: string}
+          description: When set, restrict runs to this project.
+        - name: workflowId
+          in: query
+          required: false
+          schema: {type: string}
+          description: When set, restrict runs to this workflow.
+        - name: q
+          in: query
+          required: false
+          schema: {type: string}
+          description: Case-insensitive match against run id, input, workflow name, or linked issue title (paginated mode).
+        - name: filter
+          in: query
+          required: false
+          schema: {type: string}
+          description: Derived run filter (all, active, failedstep, queued, paused, waiting, succeeded, failed, cancelled, approval) in paginated mode.
+        - name: responsible
+          in: query
+          required: false
+          schema: {type: string, enum: [me]}
+          description: Restrict runs to the caller's responsible runs or linked assigned issues.
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, minimum: 1, maximum: 200}
+          description: When omitted, the response is Run[]. When set, the response is a page object for SOP runs and limit is capped at 200.
+        - name: offset
+          in: query
+          required: false
+          schema: {type: integer, minimum: 0}
       responses:
         "200":
-          $ref: "#/components/responses/RunList"
+          description: Run summaries, or a page when limit is set
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: array
+                    items:
+                      $ref: "#/components/schemas/Run"
+                  - $ref: "#/components/schemas/RunListPage"
         "401":
           $ref: "#/components/responses/Unauthorized"
     post:
@@ -3579,6 +3668,39 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+  /api/run-stats:
+    get:
+      tags: [Runs]
+      operationId: getRunStats
+      summary: Run overview totals and derived filter counts
+      parameters:
+        - name: projectId
+          in: query
+          required: false
+          schema: {type: string}
+        - name: workflowId
+          in: query
+          required: false
+          schema: {type: string}
+          description: Restrict tab counts to this workflow; overview totals stay scope-wide.
+        - name: q
+          in: query
+          required: false
+          schema: {type: string}
+          description: Restrict tab counts to this search; overview totals stay scope-wide.
+        - name: responsible
+          in: query
+          required: false
+          schema: {type: string, enum: [me]}
+      responses:
+        "200":
+          description: Run statistics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunStats"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
   /api/runs/preflight:
     post:
       tags: [Runs]
@@ -5996,6 +6118,32 @@ components:
           type: string
           maxLength: 2000
           description: Optional repository naming instructions for AI mode.
+    IssueListProgress:
+      type: object
+      properties:
+        done: {type: integer}
+        total: {type: integer}
+        pct: {type: integer}
+    IssueListSummary:
+      type: object
+      description: Compact derived row state for a paginated requirement list item.
+      properties:
+        health: {type: string}
+        stageKey: {type: string}
+        stageLabel: {type: string}
+        stageHint: {type: string}
+        needsMe: {type: boolean}
+        needsConfirm: {type: boolean}
+        conversation: {type: boolean}
+        failed: {type: boolean}
+        statusBucket: {type: string}
+        healthRank: {type: integer}
+        pendingMrs: {type: integer}
+        progress:
+          $ref: "#/components/schemas/IssueListProgress"
+        latestTaskId: {type: string}
+        latestRunId: {type: string}
+        latestRunStatus: {type: string}
     IssueListPage:
       type: object
       required: [items, total, offset, limit, hasMore]
@@ -6004,6 +6152,24 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Issue"
+        tasks:
+          type: array
+          description: Tasks referenced by the page issues only.
+          items:
+            $ref: "#/components/schemas/Task"
+        runs:
+          type: array
+          description: Compact run headers referenced by the page issues only; node summaries are attached only to the latest lane runs.
+          items:
+            $ref: "#/components/schemas/Run"
+        related:
+          type: array
+          description: Parent, dependency and child issues needed to render the page.
+          items:
+            $ref: "#/components/schemas/Issue"
+        stats:
+          $ref: "#/components/schemas/IssueStats"
+          description: Requirement statistics computed from the same list context as the page.
         total:
           type: integer
         offset:
@@ -6012,10 +6178,41 @@ components:
           type: integer
         hasMore:
           type: boolean
+    IssueProjectStats:
+      type: object
+      properties:
+        requirements: {type: integer}
+        active: {type: integer}
+        attention: {type: integer}
+        closed: {type: integer}
+        pendingMrs: {type: integer}
+        runs: {type: integer}
+    IssueStats:
+      type: object
+      properties:
+        projectId: {type: string}
+        requirements: {type: integer}
+        active: {type: integer}
+        attention: {type: integer}
+        closed: {type: integer}
+        pendingMrs: {type: integer}
+        runs: {type: integer}
+        pendingApprovals: {type: integer}
+        assignees:
+          type: object
+          description: Requirement counts keyed by assignee user or agent ID.
+          additionalProperties: {type: integer}
+        unassigned: {type: integer}
+        projects:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/IssueProjectStats"
     Issue:
       type: object
       required: [projectId, title]
       properties:
+        summary:
+          $ref: "#/components/schemas/IssueListSummary"
         closureAllowed:
           type: boolean
           readOnly: true
@@ -6521,6 +6718,56 @@ components:
         createdAt:
           type: string
           format: date-time
+    RunFilterCounts:
+      type: object
+      properties:
+        all: {type: integer}
+        active: {type: integer}
+        failedstep: {type: integer}
+        queued: {type: integer}
+        paused: {type: integer}
+        waiting: {type: integer}
+        succeeded: {type: integer}
+        failed: {type: integer}
+        cancelled: {type: integer}
+    RunStats:
+      type: object
+      properties:
+        projectId: {type: string}
+        total: {type: integer}
+        succeeded: {type: integer}
+        failed: {type: integer}
+        totalTokens: {type: integer}
+        live: {type: boolean}
+        pendingApprovals: {type: integer}
+        counts:
+          $ref: "#/components/schemas/RunFilterCounts"
+    RunListPage:
+      type: object
+      required: [items, total, offset, limit, hasMore]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Run"
+        tasks:
+          type: array
+          description: Tasks needed by the page rows and their linked issue context.
+          items:
+            $ref: "#/components/schemas/Task"
+        issues:
+          type: array
+          description: Compact issue context for the page rows.
+          items:
+            $ref: "#/components/schemas/Issue"
+        total:
+          type: integer
+        offset:
+          type: integer
+        limit:
+          type: integer
+        hasMore:
+          type: boolean
     Run:
       type: object
       required: [id, workflowId, status]

@@ -119,6 +119,167 @@ func (r *RunsRepo) Runs() []domain.Run {
 	return out
 }
 
+// uniqueIDs trims, drops empty values and keeps insertion order.
+func uniqueIDs(ids []string) []string {
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+// runListSnapshotExpr projects only the frozen workflow metadata needed by a
+// list row. The workflow graph and node definitions are loaded from the
+// catalog or node summaries instead of transferring the full snapshot.
+func (r *RunsRepo) runListSnapshotExpr() string {
+	if r.isMySQL() {
+		return `JSON_OBJECT('id', JSON_UNQUOTE(JSON_EXTRACT(snapshot, '$.id')), 'name', JSON_UNQUOTE(JSON_EXTRACT(snapshot, '$.name')),
+			'collaborationMode', JSON_UNQUOTE(JSON_EXTRACT(snapshot, '$.collaborationMode')), 'status', JSON_UNQUOTE(JSON_EXTRACT(snapshot, '$.status')),
+			'version', JSON_EXTRACT(snapshot, '$.version'), 'publishedRevision', JSON_EXTRACT(snapshot, '$.publishedRevision')) AS snapshot`
+	}
+	return `json_object('id', json_extract(snapshot, '$.id'), 'name', json_extract(snapshot, '$.name'),
+		'collaborationMode', json_extract(snapshot, '$.collaborationMode'), 'status', json_extract(snapshot, '$.status'),
+		'version', json_extract(snapshot, '$.version'), 'publishedRevision', json_extract(snapshot, '$.publishedRevision')) AS snapshot`
+}
+
+// RunsForIssueList loads compact run headers for requirement list summaries.
+// It avoids wide input/snapshot/repository/timing projections and artifact/event
+// child queries, and attaches node summaries only for the latest run of each
+// requirement/workflow lane so historical runs never hydrate their node graph.
+func (r *RunsRepo) RunsForIssueList(issueIDs []string, extraRunIDs []string) ([]domain.Run, error) {
+	ids := uniqueIDs(issueIDs)
+	extra := uniqueIDs(extraRunIDs)
+	if len(ids) == 0 && len(extra) == 0 {
+		return []domain.Run{}, nil
+	}
+	q := r.DB
+	first := true
+	if len(ids) > 0 {
+		issueExpr := r.sqlExecutionContextJSONText("issueId")
+		for start := 0; start < len(ids); start += 500 {
+			batch := ids[start:min(start+500, len(ids))]
+			if first {
+				q = q.Where(issueExpr+" IN ?", batch)
+				first = false
+			} else {
+				q = q.Or(issueExpr+" IN ?", batch)
+			}
+		}
+	}
+	for start := 0; start < len(extra); start += 500 {
+		batch := extra[start:min(start+500, len(extra))]
+		if first {
+			q = q.Where("id IN ?", batch)
+			first = false
+		} else {
+			q = q.Or("id IN ?", batch)
+		}
+	}
+	var rows []runRow
+	if err := q.Select("id", "kind", "workflow_id", "status", r.runListSnapshotExpr(), "execution_context", "created_at", "updated_at").
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(rows))
+	out := make([]domain.Run, 0, len(rows))
+	for _, row := range rows {
+		if seen[row.ID] {
+			continue
+		}
+		seen[row.ID] = true
+		run := runFromRow(row)
+		if run.ExecutionContext.IsEvolutionReplay() {
+			continue
+		}
+		out = append(out, run)
+	}
+	// Node summaries are only needed for the runs the list summary actually
+	// inspects: the latest top-level run of each (issue, workflow) lane plus
+	// runs referenced by the compact task rows. Historical runs stay headers.
+	type laneKey struct{ issueID, workflowID string }
+	type latestRun struct {
+		id string
+		at time.Time
+	}
+	latestByLane := map[laneKey]latestRun{}
+	for _, run := range out {
+		issueID := strings.TrimSpace(run.ExecutionContext.IssueID)
+		if issueID == "" || strings.TrimSpace(run.ExecutionContext.ParentRunID) != "" {
+			continue
+		}
+		key := laneKey{issueID: issueID, workflowID: run.WorkflowID}
+		current, ok := latestByLane[key]
+		if !ok || run.CreatedAt.After(current.at) || (run.CreatedAt.Equal(current.at) && run.ID > current.id) {
+			latestByLane[key] = latestRun{id: run.ID, at: run.CreatedAt}
+		}
+	}
+	needed := make(map[string]bool, len(latestByLane)+len(extra))
+	for _, item := range latestByLane {
+		needed[item.id] = true
+	}
+	for _, id := range extra {
+		needed[id] = true
+	}
+	runIDs := make([]string, 0, len(needed))
+	for _, run := range out {
+		if needed[run.ID] {
+			runIDs = append(runIDs, run.ID)
+		}
+	}
+	nodes, err := r.runNodeSummaries(runIDs)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.attachWaitingApprovers(nodes); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		if n := nodes[out[i].ID]; n != nil {
+			out[i].Nodes = n
+		} else {
+			out[i].Nodes = map[string]*domain.NodeRun{}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	return out, nil
+}
+
+// AttachRunTiming fills Timing for a page of runs using their recorded timing
+// events instead of the wall-clock fallback computed from node timestamps.
+func (r *RunsRepo) AttachRunTiming(runs []domain.Run) error {
+	ids := make([]string, 0, len(runs))
+	for _, run := range runs {
+		ids = append(ids, run.ID)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	events, err := r.runTimingEvents(ids)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	for i := range runs {
+		timing := domain.ComputeRunTiming(runs[i], events[runs[i].ID], now)
+		runs[i].Timing = &timing
+	}
+	return nil
+}
+
 // RunSummaries returns list-safe Run data. The database removes large node
 // output and workflow snapshots before transfer instead of loading them just to
 // discard them in the HTTP layer.
@@ -159,9 +320,11 @@ func (r *RunsRepo) runSummariesFor(filter domain.AnalyticsFilter, issueID string
 	}
 	if projectID := strings.TrimSpace(filter.ProjectID); projectID != "" {
 		expr := r.sqlExecutionContextJSONText("projectId")
-		// Keep legacy rows with an empty project stamp; FilterRunsByProject
-		// still resolves those through the linked issue.
-		q = q.Where(expr+" = ? OR "+expr+" IS NULL OR "+expr+" = ''", projectID)
+		issueExpr := r.sqlExecutionContextJSONText("issueId")
+		// Legacy rows carry an empty project stamp and get their project from
+		// the linked issue; keep only those whose issue belongs to the target
+		// project instead of loading every unstamped run and filtering in Go.
+		q = q.Where("("+expr+" = ? OR (COALESCE("+expr+", '') = '' AND EXISTS (SELECT 1 FROM issues WHERE issues.id = "+issueExpr+" AND issues.project_id = ?)))", projectID, projectID)
 	}
 	if !filter.From.IsZero() {
 		q = q.Where("created_at >= ?", filter.From)
@@ -179,16 +342,14 @@ func (r *RunsRepo) runSummariesFor(filter domain.AnalyticsFilter, issueID string
 	//（master 用 LEFT(input, 500)，使 handler 的 clip 不再追加省略号）。
 	// Keep the frozen LOOP identity, collaboration mode, and publication metadata
 	// used in analytics. The graph, scripts, and commands stay in the database.
-	snapshotExpr := `json_object('id', json_extract(snapshot, '$.id'), 'name', json_extract(snapshot, '$.name'),
-		'collaborationMode', json_extract(snapshot, '$.collaborationMode'), 'status', json_extract(snapshot, '$.status'),
-		'version', json_extract(snapshot, '$.version'), 'publishedRevision', json_extract(snapshot, '$.publishedRevision')) AS snapshot`
-	if r.isMySQL() {
-		snapshotExpr = `JSON_OBJECT('id', JSON_UNQUOTE(JSON_EXTRACT(snapshot, '$.id')), 'name', JSON_UNQUOTE(JSON_EXTRACT(snapshot, '$.name')),
-			'collaborationMode', JSON_UNQUOTE(JSON_EXTRACT(snapshot, '$.collaborationMode')), 'status', JSON_UNQUOTE(JSON_EXTRACT(snapshot, '$.status')),
-			'version', JSON_EXTRACT(snapshot, '$.version'), 'publishedRevision', JSON_EXTRACT(snapshot, '$.publishedRevision')) AS snapshot`
-	}
+	snapshotExpr := r.runListSnapshotExpr()
+	// No SQL ORDER BY: the projection carries wide JSON/TEXT columns
+	// (execution_context, snapshot, repositories, human_context), and MySQL
+	// filesorts the whole row before returning it, which fails with
+	// "Out of sort memory" (1038) once the rows exceed sort_buffer_size
+	// (256 KiB by default). The result is sorted in Go below, same as
+	// RunnerTasks avoids the same filesort.
 	if err := q.Select("id", "kind", "workflow_id", "status", "admission_state", "queue_entered_at", "quota_exempt", "cancel_requested", "pause_requested", "human_context", "revision", "SUBSTR(input, 1, 500) AS input", "repository", "repositories", snapshotExpr, "execution_context", "usage_json", "tool_calls", "telemetry_sequence", "log_sequence", "owner_instance_id", "lease_until", "execution_generation", "workspace_host", "workspace_root", "workspace_cleaned_at", "created_at", "updated_at").
-		Order("created_at DESC, id DESC").
 		Find(&rows).Error; err != nil {
 		return nil, nil, err
 	}
@@ -271,6 +432,42 @@ func (r *RunsRepo) runSummariesFor(filter domain.AnalyticsFilter, issueID string
 		return nil, nil, nil
 	}
 	return out, timingEvents, nil
+}
+
+// RunStatusesFor loads statuses only for the task-owned run IDs being synced.
+func (r *RunsRepo) RunStatusesFor(ids []string) map[string]string {
+	ids = uniqueIDs(ids)
+	out := make(map[string]string, len(ids))
+	for start := 0; start < len(ids); start += 500 {
+		batch := ids[start:min(start+500, len(ids))]
+		var rows []runRow
+		if err := r.DB.Select("id", "status").Where("id IN ("+sqlPlaceholders(len(batch))+")", sqlArgList(batch)...).Find(&rows).Error; err != nil {
+			continue
+		}
+		for _, row := range rows {
+			out[row.ID] = row.Status
+		}
+	}
+	return out
+}
+
+// RunsWithActiveNodesFor reports active nodes only for the task-owned run IDs.
+func (r *RunsRepo) RunsWithActiveNodesFor(ids []string) map[string]bool {
+	ids = uniqueIDs(ids)
+	out := make(map[string]bool)
+	for start := 0; start < len(ids); start += 500 {
+		batch := ids[start:min(start+500, len(ids))]
+		var found []string
+		if err := r.DB.Table("run_nodes").Distinct().Select("run_id").
+			Where("run_id IN ("+sqlPlaceholders(len(batch))+") AND status IN (?, ?)", append(sqlArgList(batch), "running", "pending_input")...).
+			Pluck("run_id", &found).Error; err != nil {
+			continue
+		}
+		for _, id := range found {
+			out[id] = true
+		}
+	}
+	return out
 }
 
 // RunStatuses returns only the fields needed to reconcile task state. It keeps
