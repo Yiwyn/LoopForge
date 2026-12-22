@@ -73,6 +73,9 @@ func TestIssueListReturnsOnlyPageRowsAndCompactData(t *testing.T) {
 	if page.Runs[0].Input != "" || page.Runs[0].HumanContext != "" {
 		t.Fatalf("list runs must not include wide payloads: %+v", page.Runs[0])
 	}
+	if page.Stats == nil || page.Stats.Requirements != 2 || page.Stats.Active != 1 || page.Stats.Attention != 1 || page.Stats.Runs != 2 || page.Stats.PendingApprovals != 0 {
+		t.Fatalf("page stats = %+v", page.Stats)
+	}
 
 	second := requestJSON[issueListPage](t, h, http.MethodGet, "/api/issues?projectId=req-list&limit=1&offset=1", nil, http.StatusOK)
 	if second.Total != 2 || len(second.Items) != 1 || second.Items[0].ID != "req-a" || second.HasMore {

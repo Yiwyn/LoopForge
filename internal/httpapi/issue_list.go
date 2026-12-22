@@ -19,9 +19,9 @@ type issueListSummary struct {
 	StageLabel      string            `json:"stageLabel,omitempty"`
 	StageHint       string            `json:"stageHint,omitempty"`
 	NeedsMe         bool              `json:"needsMe"`
-	NeedsConfirm    bool              `json:"needsConfirm,omitempty"`
-	Conversation    bool              `json:"conversation,omitempty"`
-	Failed          bool              `json:"failed,omitempty"`
+	NeedsConfirm    bool              `json:"needsConfirm"`
+	Conversation    bool              `json:"conversation"`
+	Failed          bool              `json:"failed"`
 	StatusBucket    string            `json:"statusBucket"`
 	HealthRank      int               `json:"healthRank"`
 	PendingMRs      int               `json:"pendingMrs,omitempty"`
@@ -56,12 +56,44 @@ type issueListFilter struct {
 type issueListContext struct {
 	issues        []domain.Issue
 	allIssues     []domain.Issue
+	graph         issueListGraph
 	projects      map[string]domain.Project
 	tasksByIssue  map[string][]domain.Task
 	runsByIssue   map[string][]domain.Run
 	summaries     map[string]issueListSummary
 	workflowCache map[string]domain.WorkflowDefinition
 	workflow      func(string) domain.WorkflowDefinition
+}
+
+// issueListGraph indexes project-scoped parent/child and dependency lookups so
+// prerequisite checks stay O(1) per edge instead of rescanning every issue.
+type issueListGraph struct {
+	byProjectID      map[string]map[string]domain.Issue
+	childrenByParent map[string][]domain.Issue
+}
+
+func issueListGraphKey(projectID, id string) string {
+	return projectID + "\x00" + id
+}
+
+func buildIssueListGraph(issues []domain.Issue) issueListGraph {
+	graph := issueListGraph{
+		byProjectID:      make(map[string]map[string]domain.Issue),
+		childrenByParent: make(map[string][]domain.Issue),
+	}
+	for _, issue := range issues {
+		group := graph.byProjectID[issue.ProjectID]
+		if group == nil {
+			group = make(map[string]domain.Issue)
+			graph.byProjectID[issue.ProjectID] = group
+		}
+		group[issue.ID] = issue
+		if parent := strings.TrimSpace(issue.ParentID); parent != "" && parent != issue.ID {
+			key := issueListGraphKey(issue.ProjectID, parent)
+			graph.childrenByParent[key] = append(graph.childrenByParent[key], issue)
+		}
+	}
+	return graph
 }
 
 type issueStats struct {
@@ -91,6 +123,7 @@ func (h issuesHandlers) buildIssueListContext(issues []domain.Issue, allIssues [
 	ctx := issueListContext{
 		issues:        issues,
 		allIssues:     allIssues,
+		graph:         buildIssueListGraph(allIssues),
 		projects:      map[string]domain.Project{},
 		tasksByIssue:  map[string][]domain.Task{},
 		runsByIssue:   map[string][]domain.Run{},
@@ -116,7 +149,7 @@ func (h issuesHandlers) buildIssueListContext(issues []domain.Issue, allIssues [
 	for _, issue := range issues {
 		ids = append(ids, issue.ID)
 	}
-	tasks := h.repo.TasksForIssues(ids)
+	tasks := h.repo.IssueListTasks(ids)
 	runIDs := make([]string, 0, len(tasks))
 	for _, task := range tasks {
 		if strings.TrimSpace(task.RunID) != "" {
@@ -149,7 +182,7 @@ func (h issuesHandlers) buildIssueListContext(issues []domain.Issue, allIssues [
 		ctx.summaries[issue.ID] = issueListSummarize(
 			issue,
 			ctx.projects[issue.ProjectID],
-			allIssues,
+			ctx.graph,
 			ctx.tasksByIssue[issue.ID],
 			ctx.runsByIssue[issue.ID],
 			ctx.workflow,
@@ -311,12 +344,12 @@ func issueListMatchesQuery(issue domain.Issue, project domain.Project, query str
 	return strings.Contains(hay, raw)
 }
 
-func issueListSummarize(issue domain.Issue, project domain.Project, allIssues []domain.Issue, tasks []domain.Task, runs []domain.Run, workflow func(string) domain.WorkflowDefinition) issueListSummary {
+func issueListSummarize(issue domain.Issue, project domain.Project, graph issueListGraph, tasks []domain.Task, runs []domain.Run, workflow func(string) domain.WorkflowDefinition) issueListSummary {
 	task := issueListLatestTask(issue, tasks)
 	run := issueListLatestRun(issue, task, runs)
 	needsConfirm := issueListClarificationNeedsConfirm(issue)
 	conversation := issueListConversationWorkspace(issue, task, run, runs)
-	stage := issueListCurrentStage(issue, project, allIssues, task, tasks, run, runs, workflow)
+	stage := issueListCurrentStage(issue, project, graph, task, tasks, run, runs, workflow)
 	health := issueListRunHealth(issue, task, run, runs, needsConfirm, conversation)
 	needsMe := stage.Key == "waiting" || stage.Key == "confirm" || health == "attention" ||
 		(stage.Key != "closed" && issueListAwaitsApproval(run))
@@ -338,7 +371,7 @@ func issueListSummarize(issue domain.Issue, project domain.Project, allIssues []
 		summary.LatestRunStatus = issueListNormalizeRunStatus(run.Status)
 		summary.Failed = !conversation && (run.Status == "failed" || issueListNormalizeRunStatus(run.Status) == "cancelled" || issueListHasFailedNode(run))
 	}
-	summary.Progress = issueListProgressFor(issue, run, workflow(issue.WorkflowID))
+	summary.Progress = issueListProgressFor(issue, run, workflow(issueListWorkflowID(issue, project)))
 	summary.StatusBucket = issueListStatusBucket(issue, stage)
 	summary.HealthRank = issueListHealthRank(health, needsMe)
 	return summary
@@ -389,6 +422,19 @@ func issueListLatestRun(issue domain.Issue, task *domain.Task, runs []domain.Run
 		}
 	}
 	return latest
+}
+
+func issueListWorkflowID(issue domain.Issue, project domain.Project) string {
+	workflowID := strings.TrimSpace(issue.WorkflowID)
+	if workflowID == "" {
+		if bindings := domain.ResolveSOPBindings(issue, project); len(bindings) > 0 {
+			workflowID = strings.TrimSpace(bindings[0].WorkflowID)
+		}
+	}
+	if workflowID == "" {
+		workflowID = strings.TrimSpace(project.WorkflowID)
+	}
+	return workflowID
 }
 
 func issueListClarificationNeedsConfirm(issue domain.Issue) bool {
@@ -635,25 +681,19 @@ func issueListStatusCompleted(issue domain.Issue) bool {
 	return false
 }
 
-func issueListHasUnmetPrerequisites(issue domain.Issue, allIssues []domain.Issue) bool {
-	byID := map[string]domain.Issue{}
-	children := []domain.Issue{}
-	for _, other := range allIssues {
-		if other.ProjectID != issue.ProjectID {
-			continue
-		}
-		byID[other.ID] = other
-		if other.ID != issue.ID && other.ParentID == issue.ID {
-			children = append(children, other)
-		}
-	}
+func issueListHasUnmetPrerequisites(issue domain.Issue, graph issueListGraph) bool {
+	byID := graph.byProjectID[issue.ProjectID]
 	for _, id := range issue.DependsOn {
 		dep, ok := byID[id]
 		if ok && dep.ID != issue.ID && !issueListStatusCompleted(dep) {
 			return true
 		}
 	}
+	children := graph.childrenByParent[issueListGraphKey(issue.ProjectID, issue.ID)]
 	for _, child := range children {
+		if child.ID == issue.ID {
+			continue
+		}
 		if !issueListStatusCompleted(child) && !strings.EqualFold(strings.TrimSpace(child.Status), "cancelled") {
 			return true
 		}
@@ -823,7 +863,7 @@ func issueListLaneStage(issue domain.Issue, project domain.Project, tasks []doma
 	return issueListStage{Key: "active", Label: strings.Join(labels, " / "), Hint: "多条 LOOP 并行"}, true
 }
 
-func issueListCurrentStage(issue domain.Issue, project domain.Project, allIssues []domain.Issue, task *domain.Task, tasks []domain.Task, run *domain.Run, runs []domain.Run, workflow func(string) domain.WorkflowDefinition) issueListStage {
+func issueListCurrentStage(issue domain.Issue, project domain.Project, graph issueListGraph, task *domain.Task, tasks []domain.Task, run *domain.Run, runs []domain.Run, workflow func(string) domain.WorkflowDefinition) issueListStage {
 	if issue.ManuallyClosed() {
 		return issueListStage{Key: "closed", Label: "已关闭", Hint: "需求已手动关闭，重新打开后才可再次触发 LOOP"}
 	}
@@ -858,7 +898,7 @@ func issueListCurrentStage(issue domain.Issue, project domain.Project, allIssues
 		if issue.Status == "done" {
 			return issueListStage{Key: "closed", Label: "已完成", Hint: "需求已完成"}
 		}
-		if issueListHasUnmetPrerequisites(issue, allIssues) {
+		if issueListHasUnmetPrerequisites(issue, graph) {
 			return issueListStage{Key: "prerequisites", Label: "等待前置需求", Hint: "依赖的需求尚未完成"}
 		}
 		if issue.Clarification.Status == domain.ClarificationInProgress && len(issue.Clarification.Questions) > 0 {
@@ -890,7 +930,7 @@ func issueListCurrentStage(issue domain.Issue, project domain.Project, allIssues
 	}
 	defs := run.WorkflowSnapshot.Nodes
 	if len(defs) == 0 {
-		defs = workflow(issue.WorkflowID).Nodes
+		defs = workflow(issueListWorkflowID(issue, project)).Nodes
 	}
 	names := map[string]string{}
 	for _, def := range defs {
@@ -1096,6 +1136,7 @@ func (h issuesHandlers) listIssuePage(c *gin.Context, allIssues []domain.Issue, 
 	if err != nil {
 		return issueListPage{}, err
 	}
+	stats := h.issueStatsForContext(c, allIssues, ctx, projectID, false)
 	filtered := make([]domain.Issue, 0, len(allIssues))
 	for _, issue := range allIssues {
 		if filter.matches(issue, ctx.projects[issue.ProjectID], ctx.summaries[issue.ID]) {
@@ -1150,28 +1191,69 @@ func (h issuesHandlers) listIssuePage(c *gin.Context, allIssues []domain.Issue, 
 	if page == nil {
 		page = []domain.Issue{}
 	}
-	for i := range page {
-		operations := make([]domain.IssueOperation, len(page[i].Operations))
-		copy(operations, page[i].Operations)
+	pageIDs := make(map[string]bool, len(page))
+	pageIDList := make([]string, 0, len(page))
+	allByID := make(map[string]domain.Issue, len(allIssues))
+	for _, issue := range allIssues {
+		allByID[issue.ID] = issue
+	}
+	relatedIDs := map[string]bool{}
+	for _, issue := range page {
+		pageIDs[issue.ID] = true
+		pageIDList = append(pageIDList, issue.ID)
+	}
+	relatedIDList := make([]string, 0)
+	for _, issue := range page {
+		addRelated := func(id string) {
+			id = strings.TrimSpace(id)
+			if id == "" || pageIDs[id] || relatedIDs[id] {
+				return
+			}
+			if _, ok := allByID[id]; !ok {
+				return
+			}
+			relatedIDs[id] = true
+			relatedIDList = append(relatedIDList, id)
+		}
+		addRelated(issue.ParentID)
+		for _, dep := range issue.DependsOn {
+			addRelated(dep)
+		}
+		for _, child := range ctx.graph.childrenByParent[issueListGraphKey(issue.ProjectID, issue.ID)] {
+			addRelated(child.ID)
+		}
+	}
+	// Hydrate full payloads only for rows that are actually returned.
+	allIDs := append(append([]string{}, pageIDList...), relatedIDList...)
+	fullByID := map[string]domain.Issue{}
+	for _, issue := range h.repo.IssuesByIDs(allIDs) {
+		fullByID[issue.ID] = issue
+	}
+	fullPage := make([]domain.Issue, 0, len(page))
+	for _, issue := range page {
+		if full, ok := fullByID[issue.ID]; ok {
+			fullPage = append(fullPage, full)
+		} else {
+			fullPage = append(fullPage, issue)
+		}
+	}
+	for i := range fullPage {
+		operations := make([]domain.IssueOperation, len(fullPage[i].Operations))
+		copy(operations, fullPage[i].Operations)
 		for j := range operations {
 			operations[j].Changes = nil
 		}
-		page[i].Operations = operations
+		fullPage[i].Operations = operations
 	}
-	views, err := h.issueDeletionViews(page)
+	views, err := h.issueDeletionViews(fullPage)
 	if err != nil {
 		return issueListPage{}, err
 	}
-	pageIDs := make(map[string]bool, len(page))
 	for i := range page {
-		pageIDs[page[i].ID] = true
 		summary := ctx.summaries[page[i].ID]
 		views[i].Summary = &summary
 	}
-	tasks := make([]domain.Task, 0)
-	for _, issue := range page {
-		tasks = append(tasks, ctx.tasksByIssue[issue.ID]...)
-	}
+	tasks := h.repo.TasksForIssues(pageIDList)
 	sort.Slice(tasks, func(i, j int) bool {
 		if !tasks[i].CreatedAt.Equal(tasks[j].CreatedAt) {
 			return tasks[i].CreatedAt.After(tasks[j].CreatedAt)
@@ -1198,36 +1280,12 @@ func (h issuesHandlers) listIssuePage(c *gin.Context, allIssues []domain.Issue, 
 		}
 		return runs[i].ID > runs[j].ID
 	})
-	relatedByID := map[string]domain.Issue{}
-	for _, issue := range page {
-		addRelated := func(id string) {
-			if id == "" || pageIDs[id] {
-				return
-			}
-			if _, ok := relatedByID[id]; ok {
-				return
-			}
-			for _, candidate := range allIssues {
-				if candidate.ID == id {
-					candidate.Operations = nil
-					relatedByID[id] = candidate
-					return
-				}
-			}
+	related := make([]domain.Issue, 0, len(relatedIDList))
+	for _, id := range relatedIDList {
+		if issue, ok := fullByID[id]; ok {
+			issue.Operations = nil
+			related = append(related, issue)
 		}
-		addRelated(issue.ParentID)
-		for _, dep := range issue.DependsOn {
-			addRelated(dep)
-		}
-		for _, candidate := range allIssues {
-			if candidate.ParentID == issue.ID {
-				addRelated(candidate.ID)
-			}
-		}
-	}
-	related := make([]domain.Issue, 0, len(relatedByID))
-	for _, issue := range relatedByID {
-		related = append(related, issue)
 	}
 	sort.Slice(related, func(i, j int) bool { return related[i].ID < related[j].ID })
 	return issueListPage{
@@ -1235,6 +1293,7 @@ func (h issuesHandlers) listIssuePage(c *gin.Context, allIssues []domain.Issue, 
 		Tasks:   tasks,
 		Runs:    runSummaries(runs, locale.Request(c.Request)),
 		Related: related,
+		Stats:   &stats,
 		Total:   total,
 		Offset:  offset,
 		Limit:   limit,
@@ -1245,14 +1304,8 @@ func (h issuesHandlers) listIssuePage(c *gin.Context, allIssues []domain.Issue, 
 func (h issuesHandlers) issueStats(c *gin.Context) {
 	projectID := strings.TrimSpace(c.Query("projectId"))
 	allProjects := c.Query("allProjects") == "1" || strings.EqualFold(c.Query("allProjects"), "true")
-	var all []domain.Issue
-	if projectID != "" {
-		all = h.repo.ProjectIssues(projectID)
-	} else {
-		all = h.repo.Issues()
-	}
-	allowedProjects, restricted := h.visibleProjectIDSet(c.Request)
-	if restricted {
+	all := h.repo.IssueSyncRows(projectID)
+	if allowedProjects, restricted := h.visibleProjectIDSet(c.Request); restricted {
 		visible := make([]domain.Issue, 0, len(all))
 		for _, issue := range all {
 			if issue.ProjectID == "" || allowedProjects[issue.ProjectID] {
@@ -1266,6 +1319,12 @@ func (h issuesHandlers) issueStats(c *gin.Context) {
 		respond(c, err)
 		return
 	}
+	out := h.issueStatsForContext(c, all, ctx, projectID, allProjects)
+	c.JSON(http.StatusOK, out)
+}
+
+func (h issuesHandlers) issueStatsForContext(c *gin.Context, all []domain.Issue, ctx issueListContext, projectID string, allProjects bool) issueStats {
+	allowedProjects, restricted := h.visibleProjectIDSet(c.Request)
 	projects := h.repo.Projects()
 	projectByID := make(map[string]domain.Project, len(projects))
 	for _, project := range projects {
@@ -1338,23 +1397,30 @@ func (h issuesHandlers) issueStats(c *gin.Context) {
 	if user, ok := h.requestUser(c.Request, true); ok && user != nil && !user.IsGuest && user.ID > 0 {
 		uid = user.ID
 	}
-	runStats := h.repo.SOPRunsForStats(projectID, issueIDs)
-	for _, run := range runStats {
-		pid := domain.RunProjectID(run, issueProject[run.ExecutionContext.IssueID])
+	runStats := h.repo.SOPRunStats(projectID, issueIDs)
+	for pid, count := range runStats.ByProject {
 		if projectID != "" && !allProjects && pid != projectID {
 			continue
 		}
 		if restricted && pid != "" && !allowedProjects[pid] {
 			continue
 		}
-		out.Runs++
-		pending := runPendingApproval(run, uid, projectByID[pid])
-		if pending {
-			out.PendingApprovals++
-		}
+		out.Runs += count
 		if pid != "" && (allProjects || projectID == "") {
 			ps := ensureProject(pid)
-			ps.Runs++
+			ps.Runs += count
+		}
+	}
+	for _, run := range runStats.Waiting {
+		pid := domain.RunProjectID(run, issueProject[strings.TrimSpace(run.ExecutionContext.IssueID)])
+		if projectID != "" && !allProjects && pid != projectID {
+			continue
+		}
+		if restricted && pid != "" && !allowedProjects[pid] {
+			continue
+		}
+		if runPendingApproval(run, uid, projectByID[pid]) {
+			out.PendingApprovals++
 		}
 	}
 	if allProjects {
@@ -1362,7 +1428,7 @@ func (h issuesHandlers) issueStats(c *gin.Context) {
 			out.Projects[id] = *ps
 		}
 	}
-	c.JSON(http.StatusOK, out)
+	return out
 }
 
 func issueListAssigneeKeys(issue domain.Issue) []string {

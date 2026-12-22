@@ -15,7 +15,7 @@ const state = {
   sopScope:'project', agentScope:'project', ruleScope:'project', skillScope:'project', sandboxScope:'project',
   issueRunFilter:'', issueStatusFilter:'', issueAssigneeFilter:'', issueQuery:'', issueView:localStorage.getItem('agentflow.issueView')||'table',
   issueSnapshotReady:false, issueSnapshotError:'', issueListPage:null, issueStats:null, projectIssueStats:null, issueRelatedIssues:[],
-  runListPage:null, runListItems:[], runListTasks:[], runListIssues:[], runStats:null, runStatsQuery:null,
+  runListPage:null, runListItems:[], runListTasks:[], runListIssues:[], runStats:null, runStatsQuery:null, approvalBadgeStats:null,
   assetType:'sandboxes', selectedAsset:null, assetQuery:'', assetDirty:false, mcpTab:'installed', mcpScope:'project', mcpMarket:[], mcpQuery:'', editingMCPId:'', poll:null, runStream:null,
   obsTab:'overview', obsDeliveryFilter:'all', obsTraceRunId:null, obsTraceAdapter:'live', obsScope:localStorage.getItem('agentflow.obsScope')==='project'?'project':'user', obsUserFilter:'', obsSourceFilter:'', obsUserFilterReady:false, obsTrendGrain:['day','week','month','all'].includes(localStorage.getItem('agentflow.obsTrendGrain'))?localStorage.getItem('agentflow.obsTrendGrain'):'all', obsPeriodKey:'', obsTrendMetric:['runs','issues','cost'].includes(localStorage.getItem('agentflow.obsTrendMetric'))?localStorage.getItem('agentflow.obsTrendMetric'):'tokens', obsCrossProject:null, drawerOpen:false, issueDetailTab:'overview', issueDetailData:null, propTab:'basic',
   uiScroll:{runId:'', nodeId:'', graphLeft:0, feedTop:0, telTop:0, feedStick:true, telStick:true},
@@ -998,6 +998,17 @@ function staleRuns(){return scopedRuns(sopRuns(state.data?.runs).filter(isStaleR
 async function refreshDashboard(){
   try{
     const opt={silent:true},ticket=issueSnapshotTicket();
+    const projectId=state.projectFilter||'';
+    const params=[];if(projectId)params.push('projectId='+encodeURIComponent(projectId));
+    params.push('limit=200','offset=0');
+    const payload=await api('/api/issues?'+params.join('&'),opt);
+    if(payload&&!Array.isArray(payload)&&Array.isArray(payload.items)){
+      const issues=payload.items,tasks=Array.isArray(payload.tasks)?payload.tasks:[],runs=Array.isArray(payload.runs)?payload.runs:[];
+      if(!applyIssueSnapshot(ticket,{issues,tasks,runs}))return;
+      if(payload.stats)applyIssueStats(payload.stats,projectId);
+      state.issueRelatedIssues=Array.isArray(payload.related)?payload.related:[];
+      renderDashboard();updateApprovalBadge();return;
+    }
     const [runs,tasks,issues]=await Promise.all([api('/api/runs',opt),api('/api/tasks',opt),api('/api/issues',opt)]);
     applyIssueSnapshot(ticket,{runs,tasks,issues});
     renderDashboard();
@@ -2356,7 +2367,7 @@ async function selectProject(projectId){
   const projectChanged=state.projectFilter!==projectId;
   if(projectChanged&&state.drawerOpen)closeIssueDrawer();
   state.projectFilter=projectId;state.selectedIssue=null;
-  if(projectChanged){state.issueSnapshotReady=false;state.issueSnapshotError='';state.issueListPage=null;state.issueRelatedIssues=[];state.issueStats=null;state.runListPage=null;state.runListItems=[];state.runListTasks=[];state.runListIssues=[];state.runStats=null;state.runStatsQuery=null;}
+  if(projectChanged){state.issueSnapshotReady=false;state.issueSnapshotError='';state.issueListPage=null;state.issueRelatedIssues=[];state.issueStats=null;state.runListPage=null;state.runListItems=[];state.runListTasks=[];state.runListIssues=[];state.runStats=null;state.runStatsQuery=null;state.approvalBadgeStats=null;}
   if(followProjectDetail){
     const tab=state.projectAdminTab;
     resetProjectAdminDetail();

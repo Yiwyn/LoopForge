@@ -116,6 +116,34 @@ func TestRunListReturnsOnlyPageRowsAndCompactContext(t *testing.T) {
 	if query.Total != 1 || query.Items[0].ID != "run-mid" {
 		t.Fatalf("query = %+v", query)
 	}
+	byIssue := requestJSON[runListPage](t, h, http.MethodGet, "/api/runs?projectId=run-list&q=Run%20alpha&limit=20", nil, http.StatusOK)
+	if byIssue.Total != 2 {
+		t.Fatalf("issue-title query = %+v", byIssue)
+	}
+	activePage := requestJSON[runListPage](t, h, http.MethodGet, "/api/runs?projectId=run-list&filter=active&limit=20", nil, http.StatusOK)
+	if activePage.Total != 0 || len(activePage.Items) != 0 {
+		t.Fatalf("failedstep run must not appear as active: %+v", activePage)
+	}
+	succeeded := requestJSON[runListPage](t, h, http.MethodGet, "/api/runs?projectId=run-list&filter=succeeded&limit=20", nil, http.StatusOK)
+	if succeeded.Total != 1 || succeeded.Items[0].ID != "run-old" {
+		t.Fatalf("succeeded filter = %+v", succeeded)
+	}
+	failed := requestJSON[runListPage](t, h, http.MethodGet, "/api/runs?projectId=run-list&filter=failed&limit=20", nil, http.StatusOK)
+	if failed.Total != 1 || failed.Items[0].ID != "run-failed" {
+		t.Fatalf("failed filter = %+v", failed)
+	}
+	approval := requestJSON[runListPage](t, h, http.MethodGet, "/api/runs?projectId=run-list&filter=approval&limit=20", nil, http.StatusOK)
+	if approval.Total != 1 || len(approval.Items) != 1 || approval.Items[0].ID != "run-newest" {
+		t.Fatalf("approval filter = %+v", approval)
+	}
+	stats := requestJSON[runStats](t, h, http.MethodGet, "/api/run-stats?projectId=run-list", nil, http.StatusOK)
+	if stats.Total != 4 || stats.Counts.All != 4 || stats.Counts.Waiting != 1 || stats.Counts.FailedStep != 1 || stats.Counts.Succeeded != 1 || stats.Counts.Failed != 1 || stats.Counts.Active != 0 {
+		t.Fatalf("list stats = %+v", stats)
+	}
+	stats2 := requestJSON[runStats](t, h, http.MethodGet, "/api/run-stats?projectId=run-other", nil, http.StatusOK)
+	if stats2.Total != 1 || stats2.Counts.All != 1 {
+		t.Fatalf("other project stats = %+v", stats2)
+	}
 }
 
 func TestRunStatsCountsStatusesTokensLiveAndApprovals(t *testing.T) {

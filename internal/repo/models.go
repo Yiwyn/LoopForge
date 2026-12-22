@@ -308,7 +308,7 @@ func (sharedScheduleVersionRow) TableName() string { return "shared_schedule_ver
 
 type issueRow struct {
 	ID             string     `gorm:"column:id;primaryKey;size:64"`
-	ProjectID      string     `gorm:"column:project_id;index:idx_issues_project_status;size:64"`
+	ProjectID      string     `gorm:"column:project_id;index:idx_issues_project_status;index:idx_issues_project_updated,priority:1;size:64"`
 	Number         int        `gorm:"column:number"`
 	Title          string     `gorm:"column:title;size:512"`
 	Status         string     `gorm:"column:status;index:idx_issues_project_status,priority:2;size:32"`
@@ -319,7 +319,7 @@ type issueRow struct {
 	ExternalID     string     `gorm:"column:external_id;index:idx_issues_source_ext,priority:2;size:128"`
 	Payload        []byte     `gorm:"column:payload;type:json"`
 	Created        *time.Time `gorm:"column:created_at"`
-	Updated        *time.Time `gorm:"column:updated_at"`
+	Updated        *time.Time `gorm:"column:updated_at;index:idx_issues_project_updated,priority:2"`
 }
 
 func (issueRow) TableName() string { return "issues" }
@@ -335,11 +335,11 @@ func (issueCommentRow) TableName() string { return "issue_comments" }
 
 type taskRow struct {
 	ID      string     `gorm:"column:id;primaryKey;size:64"`
-	IssueID string     `gorm:"column:issue_id;index:idx_tasks_issue;size:64"`
-	RunID   string     `gorm:"column:run_id;index:idx_tasks_run;size:64"`
+	IssueID string     `gorm:"column:issue_id;index:idx_tasks_issue;index:idx_tasks_issue_created,priority:1;size:64"`
+	RunID   string     `gorm:"column:run_id;index:idx_tasks_run;index:idx_tasks_run_created,priority:1;size:64"`
 	Status  string     `gorm:"column:status;size:32"`
 	Payload []byte     `gorm:"column:payload;type:json"`
-	Created *time.Time `gorm:"column:created_at"`
+	Created *time.Time `gorm:"column:created_at;index:idx_tasks_issue_created,priority:2;index:idx_tasks_run_created,priority:2"`
 	Updated *time.Time `gorm:"column:updated_at"`
 }
 
@@ -348,8 +348,8 @@ func (taskRow) TableName() string { return "tasks" }
 type runRow struct {
 	Kind               string     `gorm:"column:kind;size:32"`
 	ID                 string     `gorm:"column:id;primaryKey;size:64"`
-	WorkflowID         string     `gorm:"column:workflow_id;index:idx_runs_workflow_updated;size:64"`
-	Status             string     `gorm:"column:status;index:idx_runs_status;index:idx_runs_quota_bucket,priority:2;size:32"`
+	WorkflowID         string     `gorm:"column:workflow_id;index:idx_runs_workflow_updated;index:idx_runs_workflow_created,priority:1;size:64"`
+	Status             string     `gorm:"column:status;index:idx_runs_status;index:idx_runs_quota_bucket,priority:2;index:idx_runs_status_created,priority:1;size:32"`
 	QuotaBucket        *string    `gorm:"column:quota_bucket;size:128;index:idx_runs_quota_bucket,priority:1"`
 	QuotaProjectID     *string    `gorm:"column:quota_project_id;size:64"`
 	QuotaParentRunID   *string    `gorm:"column:quota_parent_run_id;size:64"`
@@ -379,16 +379,16 @@ type runRow struct {
 	WorkspaceEditUntil *time.Time `gorm:"column:workspace_edit_until"`
 	WorkspaceCleaned   *time.Time `gorm:"column:workspace_cleaned_at"`
 	CleanupNotBefore   *time.Time `gorm:"column:workspace_cleanup_not_before"`
-	Created            *time.Time `gorm:"column:created_at"`
+	Created            *time.Time `gorm:"column:created_at;index:idx_runs_workflow_created,priority:2;index:idx_runs_status_created,priority:2"`
 	Updated            *time.Time `gorm:"column:updated_at"`
 }
 
 func (runRow) TableName() string { return "runs" }
 
 type runNodeRow struct {
-	RunID   string `gorm:"column:run_id;primaryKey;size:64"`
+	RunID   string `gorm:"column:run_id;primaryKey;index:idx_run_nodes_run_status,priority:1;size:64"`
 	NodeID  string `gorm:"column:node_id;primaryKey;size:64"`
-	Status  string `gorm:"column:status;index:idx_run_nodes_status;size:32"`
+	Status  string `gorm:"column:status;index:idx_run_nodes_status;index:idx_run_nodes_run_status,priority:2;size:32"`
 	Attempt int    `gorm:"column:attempt"`
 	Payload []byte `gorm:"column:payload;type:json"`
 }

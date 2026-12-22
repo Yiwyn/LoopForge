@@ -29,10 +29,13 @@ type issueListPage struct {
 	// Related carries parent/child/prerequisite rows referenced by page items
 	// so relation labels and prerequisite checks stay correct across pages.
 	Related []domain.Issue `json:"related,omitempty"`
-	Total   int            `json:"total"`
-	Offset  int            `json:"offset"`
-	Limit   int            `json:"limit"`
-	HasMore bool           `json:"hasMore"`
+	// Stats is computed from the same list context so the requirement page does
+	// not run a second full summary pass just to refresh its counters.
+	Stats   *issueStats `json:"stats,omitempty"`
+	Total   int         `json:"total"`
+	Offset  int         `json:"offset"`
+	Limit   int         `json:"limit"`
+	HasMore bool        `json:"hasMore"`
 }
 
 // issuesHandlers 依赖 tasks（列表/详情触发任务状态同步）与 stream（发起 clarify）。
@@ -158,20 +161,20 @@ func (h issuesHandlers) applyTAPDImportRepositories(issue *domain.Issue, previou
 func (h issuesHandlers) issues(c *gin.Context) {
 	r := c.Request
 	if r.Method == http.MethodGet {
-		h.tasks.syncTasks()
 		projectID := strings.TrimSpace(c.Query("projectId"))
-		var all []domain.Issue
-		if projectID != "" {
-			all = h.repo.ProjectIssues(projectID)
-		} else {
-			all = h.repo.Issues()
-		}
+		h.tasks.syncTasksFor(projectID)
 		if _, ok := c.GetQuery("limit"); ok {
 			window, ok := parseListWindow(c, issueListDefaultLimit)
 			if !ok {
 				return
 			}
 			limit, offset := window.Limit, window.Offset
+			// Only requirement search reads the description; ordinary list pages
+			// stay on the lighter projection without body/audit payloads.
+			all := h.repo.IssueSyncRows(projectID)
+			if strings.TrimSpace(c.Query("q")) != "" {
+				all = h.repo.IssueListRows(projectID)
+			}
 			if allowedProjects, restricted := h.visibleProjectIDSet(r); restricted {
 				visible := make([]domain.Issue, 0, len(all))
 				for _, item := range all {
@@ -188,6 +191,12 @@ func (h issuesHandlers) issues(c *gin.Context) {
 			}
 			c.JSON(200, page)
 			return
+		}
+		var all []domain.Issue
+		if projectID != "" {
+			all = h.repo.ProjectIssues(projectID)
+		} else {
+			all = h.repo.Issues()
 		}
 		items := filterIssues(all, issueListQuery{
 			ProjectID: projectID,

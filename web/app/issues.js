@@ -174,6 +174,9 @@ function issueMatchesQuery(issue,project,query){
 }
 
 function filteredIssues(){
+  // Server-paged rows are already filtered and ordered by the API; trust the
+  // page instead of re-running a second, potentially drifting client model.
+  if(state.issueListPage?.active)return [...(state.data.issues||[])];
   const projects=state.data.projects||[];
   const accessibleProjectIds=new Set(projects.map(p=>p.id));
   let issues=state.projectFilter
@@ -361,13 +364,14 @@ function watchClarifyingIssues(){
 
 function issueKanbanCard(i){
   const {project:p,run,workflow:w}=issueExecution(i);
-  const stage=issueCurrentStage(i);
-  const progress=issueListProgress(i,run,w);
+  const s=issueServerSummary(i);
+  const stage=issueDisplayStage(i);
+  const progress=issueDisplayProgress(i,run,w);
   const key=issueKeyLabel(i);
-  const convo=conversationIssueProgress(i,run);
+  const convo=issueDisplayConversationProgress(i,s,run);
   // 对话工作区在会话删除后会被取消，那不是失败。
-  const isFailed=!conversationWorkspaceIssue(i,run)&&Boolean(run&&(['failed','cancelled'].includes(run.status)||issueHasFailedNode(run)));
-  const needsConfirm=clarificationNeedsConfirm(i);
+  const isFailed=issueDisplayFailed(i,run);
+  const needsConfirm=issueDisplayNeedsConfirm(i);
   const cardTone=needsConfirm?' needs-confirm':(isFailed?' needs-attention':'');
   return `<article class="kanban-card${cardTone}" draggable="${issueProjectWritable(i.projectId)}" data-id="${escapeHTML(i.id)}">
     <div class="kanban-card-top"><b>${escapeHTML(key)}</b>${issueSelectionCheckbox(i)}</div>
@@ -569,6 +573,41 @@ function issueRelationChips(i){
   }
   return chips.length?`<span class="issue-relation-tags">${chips.join('')}</span>`:'';
 }
+function issueServerSummary(i){return i?.summary&&typeof i.summary==='object'?i.summary:null}
+function issueDisplayStage(i){
+  const s=issueServerSummary(i);
+  if(s&&s.stageKey)return{key:s.stageKey,label:s.stageLabel||s.stageKey,hint:s.stageHint||''};
+  return issueCurrentStage(i);
+}
+function issueDisplayHealth(i){
+  const s=issueServerSummary(i);
+  return s?.health||issueRunHealth(i);
+}
+function issueDisplayProgress(i,run,w){
+  const s=issueServerSummary(i);
+  if(s?.progress&&typeof s.progress.pct==='number')return{done:Number(s.progress.done)||0,total:Number(s.progress.total)||0,pct:Number(s.progress.pct)||0};
+  return issueListProgress(i,run,w);
+}
+function issueDisplayConversation(i,run){
+  const s=issueServerSummary(i);
+  return s&&typeof s.conversation==='boolean'?s.conversation:conversationWorkspaceIssue(i,run);
+}
+function issueDisplayFailed(i,run){
+  const s=issueServerSummary(i);
+  if(s&&typeof s.failed==='boolean')return s.failed;
+  return !conversationWorkspaceIssue(i,run)&&Boolean(run&&(['failed','cancelled'].includes(run.status)||issueHasFailedNode(run)));
+}
+function issueDisplayNeedsConfirm(i){
+  const s=issueServerSummary(i);
+  return s&&typeof s.needsConfirm==='boolean'?s.needsConfirm:clarificationNeedsConfirm(i);
+}
+function issueDisplayConversationProgress(i,s,run){
+  const convo=s&&typeof s.conversation==='boolean'?s.conversation:conversationWorkspaceIssue(i,run);
+  if(!convo||issueManuallyClosed(i)||issueTrackerClosed(i)||deliveryLocked(i))return null;
+  const stage=conversationIssueStage(i);
+  return{text:stage.short,width:stage.width,title:stage.hint,done:stage.key==='closed'&&!stage.ended,ended:!!stage.ended};
+}
+
 function issueListProgress(i,run,w){
   const raw=run?runProgress(run):{done:0,total:w?.nodes?.length||0,pct:0};
   const forgedClose=deliveryLocked(i)&&String(i?.deliveryMrState||'').toLowerCase()==='closed'&&!deliveryMRLinked(i);
@@ -579,12 +618,13 @@ function issueListProgress(i,run,w){
   return raw;
 }
 function issueRow(i){
-  const {project:p,run,workflow:w}=issueExecution(i),boundRepos=(state.data.repositories||[]).filter(x=>(i.repositoryIds||[]).includes(x.id)||x.id===i.repositoryId||(!((i.repositoryIds||[]).length||i.repositoryId)&&x.id===p?.defaultRepositoryId)),issueRepos=[boundRepos.find(x=>x.id===i.repositoryId),...boundRepos.filter(x=>x.id!==i.repositoryId)].filter(Boolean),repo=issueRepos[0],repoLabel=issueRepos.length>1?lfT(`${repo?.name||'未绑定'} 等${issueRepos.length}个`,`${repo?.name||'Unbound'} +${issueRepos.length-1}`):repo?.name||'未绑定',health=issueRunHealth(i),stage=issueCurrentStage(i),progress=issueListProgress(i,run,w);
+  const {project:p,run,workflow:w}=issueExecution(i),boundRepos=(state.data.repositories||[]).filter(x=>(i.repositoryIds||[]).includes(x.id)||x.id===i.repositoryId||(!((i.repositoryIds||[]).length||i.repositoryId)&&x.id===p?.defaultRepositoryId)),issueRepos=[boundRepos.find(x=>x.id===i.repositoryId),...boundRepos.filter(x=>x.id!==i.repositoryId)].filter(Boolean),repo=issueRepos[0],repoLabel=issueRepos.length>1?lfT(`${repo?.name||'未绑定'} 等${issueRepos.length}个`,`${repo?.name||'Unbound'} +${issueRepos.length-1}`):repo?.name||'未绑定',health=issueDisplayHealth(i),stage=issueDisplayStage(i),progress=issueDisplayProgress(i,run,w);
+  const s=issueServerSummary(i);
   const sop=issueSOPLabel(i);
   const laneDots=issueLaneDots(i);
-  const convo=conversationIssueProgress(i,run);
-  const isFailed=!conversationWorkspaceIssue(i,run)&&Boolean(run&&(['failed','cancelled'].includes(run.status)||issueHasFailedNode(run)));
-  const needsConfirm=clarificationNeedsConfirm(i);
+  const convo=issueDisplayConversationProgress(i,s,run);
+  const isFailed=issueDisplayFailed(i,run);
+  const needsConfirm=issueDisplayNeedsConfirm(i);
   let progressText=`${progress.pct}%`;
   let progressCls='';
   let progressTitle=`${progress.done}/${progress.total||0} 节点`;
@@ -707,14 +747,17 @@ function refreshIssues(options={}){
       issues=allIssues===null?[]:allIssues;tasks=allTasks===null?[]:allTasks;runs=allRuns===null?[]:allRuns;
       if(![issues,tasks,runs].every(Array.isArray))throw new Error(lfT('需求数据格式无效','Invalid requirement data'));
     }else{
-      const [payload,stats]=await Promise.all([api('/api/issues'+request.query,opt),api('/api/issue-stats'+statsQuery,opt)]);
-      statsPayload=stats;
+      const payload=await api('/api/issues'+request.query,opt);
       if(payload===null||Array.isArray(payload)){
         // Older servers (and test mocks) return the legacy full array; keep
-        // loading the companion snapshots only in that fallback path.
+        // loading the companion snapshots only in this fallback path.
         issues=payload===null?[]:payload;
-        const legacy=await Promise.all([api('/api/tasks'+legacyQuery,opt),api('/api/runs'+legacyQuery,opt)]);
-        tasks=legacy[0]===null?[]:legacy[0];runs=legacy[1]===null?[]:legacy[1];
+        const legacy=await Promise.all([
+          api('/api/tasks'+legacyQuery,opt),
+          api('/api/runs'+legacyQuery,opt),
+          api('/api/issue-stats'+statsQuery,opt).catch(()=>null),
+        ]);
+        tasks=legacy[0]===null?[]:legacy[0];runs=legacy[1]===null?[]:legacy[1];statsPayload=legacy[2];
         if(![tasks,runs].every(Array.isArray))throw new Error(lfT('需求数据格式无效','Invalid requirement data'));
       }else if(payload&&Array.isArray(payload.items)){
         issues=payload.items;
@@ -722,10 +765,12 @@ function refreshIssues(options={}){
         runs=Array.isArray(payload.runs)?payload.runs:[];
         relatedIssues=Array.isArray(payload.related)?payload.related:[];
         pageMeta=serverListPageMeta(payload,request,scopedProject);
+        statsPayload=payload.stats||null;
+        if(!statsPayload)statsPayload=await api('/api/issue-stats'+statsQuery,opt).catch(()=>null);
       }else{
         throw new Error(lfT('需求数据格式无效','Invalid requirement data'));
       }
-          }
+    }
     if(!sameScope()||ticket<issueSnapshotApplied)return;
     if(!allProjects)applyIssueStats(statsPayload,scopedProject);
     state.issueListPage=pageMeta;

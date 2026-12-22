@@ -3,12 +3,11 @@ package httpapi
 import (
 	"net/http"
 	"sort"
-	"strconv"
 	"strings"
-	"time"
 
 	"agentflow/internal/domain"
 	"agentflow/internal/locale"
+	"agentflow/internal/repo"
 
 	"github.com/gin-gonic/gin"
 )
@@ -50,270 +49,29 @@ type runStats struct {
 	Counts           runFilterCounts `json:"counts"`
 }
 
-type runListData struct {
-	scoped     []domain.Run
-	issues     map[string]domain.Issue
-	tasksByRun map[string]domain.Task
-	language   locale.Language
-}
-
-func (h *runsHandlers) loadRunListData(c *gin.Context, projectID string) (runListData, bool) {
-	all, err := h.repo.RunListHeaders(projectID)
-	if err != nil {
-		respond(c, err)
-		return runListData{}, false
-	}
-	user, authenticated := h.requestUser(c.Request, true)
+func (h *runsHandlers) runListQuery(c *gin.Context, projectID string) (repo.RunListQuery, bool) {
 	allowedProjects, restricted := h.visibleProjectIDSet(c.Request)
-	q := strings.TrimSpace(c.Query("q"))
+	user, authenticated := h.requestUser(c.Request, true)
 	responsibleMe := c.Query("responsible") == "me"
 	if responsibleMe && (!authenticated || user == nil || user.ID <= 0) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录"})
-		return runListData{}, false
+		return repo.RunListQuery{}, false
 	}
-	var tasksByRun map[string]domain.Task
-	if q != "" {
-		runIDs := make([]string, 0, len(all))
-		for _, run := range all {
-			runIDs = append(runIDs, run.ID)
-		}
-		tasksByRun = map[string]domain.Task{}
-		for _, task := range h.repo.TasksForRuns(runIDs) {
-			if strings.TrimSpace(task.RunID) == "" {
-				continue
-			}
-			if _, ok := tasksByRun[task.RunID]; !ok {
-				tasksByRun[task.RunID] = task
-			}
-		}
+	q := repo.RunListQuery{
+		ProjectID:       projectID,
+		WorkflowID:      strings.TrimSpace(c.Query("workflowId")),
+		Search:          strings.TrimSpace(c.Query("q")),
+		Filter:          strings.TrimSpace(c.Query("filter")),
+		Restricted:      restricted,
+		AllowedProjects: allowedProjects,
 	}
-	issueIDs := map[string]bool{}
-	for _, run := range all {
-		execIssue := strings.TrimSpace(run.ExecutionContext.IssueID)
-		if execIssue != "" {
-			if restricted || q != "" || responsibleMe || strings.TrimSpace(run.ExecutionContext.ProjectID) == "" {
-				issueIDs[execIssue] = true
-			}
-		}
-		if q != "" && execIssue == "" {
-			if task, ok := tasksByRun[run.ID]; ok && strings.TrimSpace(task.IssueID) != "" {
-				issueIDs[strings.TrimSpace(task.IssueID)] = true
-			}
-		}
-	}
-	issues := map[string]domain.Issue{}
-	if len(issueIDs) > 0 {
-		ids := make([]string, 0, len(issueIDs))
-		for id := range issueIDs {
-			ids = append(ids, id)
-		}
-		for _, issue := range h.repo.IssueListContexts(ids) {
-			issues[issue.ID] = issue
-		}
-	}
-	visible := make([]domain.Run, 0, len(all))
-	wantUser := ""
 	if responsibleMe {
-		wantUser = strconv.FormatInt(user.ID, 10)
+		q.ResponsibleUserID = user.ID
 	}
-	for _, run := range all {
-		if restricted {
-			project := domain.RunProjectID(run, issues[strings.TrimSpace(run.ExecutionContext.IssueID)].ProjectID)
-			if project == "" {
-				if !authenticated || user == nil || user.ID <= 0 || run.ExecutionContext.ResponsibleUserID != user.ID {
-					continue
-				}
-			} else if !allowedProjects[project] {
-				continue
-			}
-		}
-		if responsibleMe && !runListMatchesResponsible(run, wantUser, issues[strings.TrimSpace(run.ExecutionContext.IssueID)]) {
-			continue
-		}
-		visible = append(visible, run)
+	if authenticated && user != nil && user.ID > 0 {
+		q.ViewerUserID = user.ID
 	}
-	return runListData{
-		scoped:     visible,
-		issues:     issues,
-		tasksByRun: tasksByRun,
-		language:   locale.Request(c.Request),
-	}, true
-}
-
-func (d runListData) filtered(workflowID, query string) []domain.Run {
-	workflowID = strings.TrimSpace(workflowID)
-	query = strings.ToLower(strings.TrimSpace(query))
-	out := make([]domain.Run, 0, len(d.scoped))
-	for _, run := range d.scoped {
-		if workflowID != "" && run.WorkflowID != workflowID {
-			continue
-		}
-		if query != "" && !d.runMatchesQuery(run, query) {
-			continue
-		}
-		out = append(out, run)
-	}
-	return out
-}
-
-func (d runListData) runIssue(run domain.Run) domain.Issue {
-	issueID := strings.TrimSpace(run.ExecutionContext.IssueID)
-	if issueID == "" {
-		if task, ok := d.tasksByRun[run.ID]; ok {
-			issueID = strings.TrimSpace(task.IssueID)
-		}
-	}
-	return d.issues[issueID]
-}
-
-func (d runListData) runMatchesQuery(run domain.Run, lowerQuery string) bool {
-	issue := d.runIssue(run)
-	workflowName := run.WorkflowSnapshot.LocalizedTemplate(d.language).Name
-	haystack := strings.ToLower(run.ID + " " + run.Input + " " + workflowName + " " + issue.Title)
-	return strings.Contains(haystack, lowerQuery)
-}
-
-func runListMatchesResponsible(run domain.Run, userID string, issue domain.Issue) bool {
-	if userID == "" {
-		return true
-	}
-	if strconv.FormatInt(run.ExecutionContext.ResponsibleUserID, 10) == userID {
-		return true
-	}
-	return issue.AssigneeUserID != 0 && strconv.FormatInt(issue.AssigneeUserID, 10) == userID
-}
-
-func runListIsGroup(run domain.Run) bool {
-	return run.Kind != domain.RunKindWorkspace && run.WorkflowSnapshot.CollaborationMode == "group"
-}
-
-func runListNormalizeStatus(status string) string {
-	status = strings.ToLower(strings.TrimSpace(status))
-	if status == "canceled" {
-		return "cancelled"
-	}
-	return status
-}
-
-func runListAwaitingConfirmation(run domain.Run) bool {
-	if run.Kind == domain.RunKindWorkspace || runListIsGroup(run) || run.PauseRequested || run.CancelRequested {
-		return false
-	}
-	if run.Status == "waiting" {
-		return true
-	}
-	if run.Status != "running" {
-		return false
-	}
-	for _, node := range run.Nodes {
-		if node != nil && node.Status == "waiting_approval" {
-			return true
-		}
-	}
-	return false
-}
-
-func runListHasFailedStep(run domain.Run) bool {
-	open := run.Status == "running" || (run.Status == "waiting" && runListAwaitingConfirmation(run))
-	if !open || run.PauseRequested || run.CancelRequested {
-		return false
-	}
-	for _, node := range run.Nodes {
-		if node != nil && node.Status == "failed" {
-			return true
-		}
-	}
-	return false
-}
-
-func runListIsStale(run domain.Run, now time.Time) bool {
-	if run.Status != "running" {
-		return false
-	}
-	at := run.UpdatedAt
-	if at.IsZero() {
-		at = run.CreatedAt
-	}
-	if at.IsZero() {
-		return true
-	}
-	return now.Sub(at) > 4*time.Minute
-}
-
-func runListIsGhost(run domain.Run) bool {
-	status := runListNormalizeStatus(run.Status)
-	if status != "failed" && status != "cancelled" {
-		return false
-	}
-	for _, node := range run.Nodes {
-		if node != nil && (node.Status == "running" || node.Status == "pending_input") {
-			return true
-		}
-	}
-	return false
-}
-
-func runListMatchesFilter(run domain.Run, key string) bool {
-	key = strings.ToLower(strings.TrimSpace(key))
-	switch key {
-	case "", "all":
-		return true
-	case "active":
-		return run.Status == "running" && !run.PauseRequested && !runListAwaitingConfirmation(run) && !runListHasFailedStep(run)
-	case "paused":
-		return run.PauseRequested || run.Status == "paused"
-	case "waiting":
-		return runListAwaitingConfirmation(run) && !runListHasFailedStep(run)
-	case "failedstep":
-		return runListHasFailedStep(run)
-	default:
-		return runListNormalizeStatus(run.Status) == key
-	}
-}
-
-func runListIsLive(run domain.Run, now time.Time) bool {
-	if run.Status == "queued" {
-		return true
-	}
-	live := run.Status == "waiting" || (run.Status == "running" && !runListIsStale(run, now)) || runListIsGhost(run)
-	if !live {
-		return false
-	}
-	return runListHasFailedStep(run) || runListAwaitingConfirmation(run) || runListMatchesFilter(run, "active")
-}
-
-func runListCounts(runs []domain.Run) runFilterCounts {
-	var counts runFilterCounts
-	increment := func(key string) {
-		switch key {
-		case "all":
-			counts.All++
-		case "active":
-			counts.Active++
-		case "failedstep":
-			counts.FailedStep++
-		case "queued":
-			counts.Queued++
-		case "paused":
-			counts.Paused++
-		case "waiting":
-			counts.Waiting++
-		case "succeeded":
-			counts.Succeeded++
-		case "failed":
-			counts.Failed++
-		case "cancelled":
-			counts.Cancelled++
-		}
-	}
-	for _, run := range runs {
-		for _, key := range runListFilterKeys {
-			if runListMatchesFilter(run, key) {
-				increment(key)
-			}
-		}
-	}
-	return counts
+	return q, true
 }
 
 func (h *runsHandlers) listRunsPage(c *gin.Context) {
@@ -322,31 +80,16 @@ func (h *runsHandlers) listRunsPage(c *gin.Context) {
 	if !ok {
 		return
 	}
-	data, ok := h.loadRunListData(c, projectID)
+	q, ok := h.runListQuery(c, projectID)
 	if !ok {
 		return
 	}
-	base := data.filtered(strings.TrimSpace(c.Query("workflowId")), strings.TrimSpace(c.Query("q")))
-	statusFilter := strings.TrimSpace(c.Query("filter"))
-	filtered := base
-	if statusFilter != "" && !strings.EqualFold(statusFilter, "all") {
-		filtered = make([]domain.Run, 0, len(base))
-		for _, run := range base {
-			if runListMatchesFilter(run, statusFilter) {
-				filtered = append(filtered, run)
-			}
-		}
+	result, err := h.repo.RunListPage(q, window.Limit, window.Offset)
+	if err != nil {
+		respond(c, err)
+		return
 	}
-	total := len(filtered)
-	offset := window.Offset
-	if offset > total {
-		offset = total
-	}
-	end := offset + window.Limit
-	if end > total {
-		end = total
-	}
-	page := append([]domain.Run(nil), filtered[offset:end]...)
+	page := result.Runs
 	if page == nil {
 		page = []domain.Run{}
 	}
@@ -355,14 +98,22 @@ func (h *runsHandlers) listRunsPage(c *gin.Context) {
 		return
 	}
 	tasks, issues := h.runListPageContext(page)
+	offset := window.Offset
+	if offset > result.Total {
+		offset = result.Total
+	}
+	returned := offset + len(page)
+	if returned > result.Total {
+		returned = result.Total
+	}
 	c.JSON(http.StatusOK, runListPage{
 		Items:   runSummaries(page, locale.Request(c.Request)),
 		Tasks:   tasks,
 		Issues:  issues,
-		Total:   total,
+		Total:   result.Total,
 		Offset:  offset,
 		Limit:   window.Limit,
-		HasMore: end < total,
+		HasMore: returned < result.Total,
 	})
 }
 
@@ -417,12 +168,25 @@ func (h *runsHandlers) runListPageContext(runs []domain.Run) ([]domain.Task, []d
 
 func (h *runsHandlers) runStats(c *gin.Context) {
 	projectID := strings.TrimSpace(c.Query("projectId"))
-	data, ok := h.loadRunListData(c, projectID)
+	q, ok := h.runListQuery(c, projectID)
 	if !ok {
 		return
 	}
-	base := data.filtered(strings.TrimSpace(c.Query("workflowId")), strings.TrimSpace(c.Query("q")))
-	out := runStats{ProjectID: projectID, Counts: runListCounts(base)}
+	overview, err := h.repo.RunListOverview(q)
+	if err != nil {
+		respond(c, err)
+		return
+	}
+	counts, err := h.repo.RunListCounts(q)
+	if err != nil {
+		respond(c, err)
+		return
+	}
+	waiting, err := h.repo.RunListWaiting(q)
+	if err != nil {
+		respond(c, err)
+		return
+	}
 	uid := int64(0)
 	if user, ok := h.requestUser(c.Request, true); ok && user != nil && !user.IsGuest && user.ID > 0 {
 		uid = user.ID
@@ -431,23 +195,44 @@ func (h *runsHandlers) runStats(c *gin.Context) {
 	for _, project := range h.repo.Projects() {
 		projects[project.ID] = project
 	}
-	now := time.Now().UTC()
-	for _, run := range data.scoped {
-		out.Total++
-		switch strings.TrimSpace(run.Status) {
-		case "succeeded":
-			out.Succeeded++
-		case "failed":
-			out.Failed++
-		}
-		out.TotalTokens += run.Usage.TotalTokens
-		if runListIsLive(run, now) {
-			out.Live = true
-		}
-		projectID := domain.RunProjectID(run, data.issues[strings.TrimSpace(run.ExecutionContext.IssueID)].ProjectID)
-		if runPendingApproval(run, uid, projects[projectID]) {
-			out.PendingApprovals++
+	issueProjects := map[string]string{}
+	issueIDs := make([]string, 0, len(waiting))
+	for _, run := range waiting {
+		if id := strings.TrimSpace(run.ExecutionContext.IssueID); id != "" {
+			issueIDs = append(issueIDs, id)
 		}
 	}
-	c.JSON(http.StatusOK, out)
+	for _, issue := range h.repo.IssueListContexts(issueIDs) {
+		issueProjects[issue.ID] = issue.ProjectID
+	}
+	pending := 0
+	for _, run := range waiting {
+		pid := domain.RunProjectID(run, issueProjects[strings.TrimSpace(run.ExecutionContext.IssueID)])
+		if projectID != "" && pid != "" && pid != projectID {
+			continue
+		}
+		if runPendingApproval(run, uid, projects[pid]) {
+			pending++
+		}
+	}
+	c.JSON(http.StatusOK, runStats{
+		ProjectID:        projectID,
+		Total:            overview.Total,
+		Succeeded:        overview.Succeeded,
+		Failed:           overview.Failed,
+		TotalTokens:      overview.TotalTokens,
+		Live:             overview.Live,
+		PendingApprovals: pending,
+		Counts: runFilterCounts{
+			All:        counts.All,
+			Active:     counts.Active,
+			FailedStep: counts.FailedStep,
+			Queued:     counts.Queued,
+			Paused:     counts.Paused,
+			Waiting:    counts.Waiting,
+			Succeeded:  counts.Succeeded,
+			Failed:     counts.Failed,
+			Cancelled:  counts.Cancelled,
+		},
+	})
 }

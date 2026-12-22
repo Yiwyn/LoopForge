@@ -2264,7 +2264,7 @@ paths:
           in: query
           required: false
           schema: {type: integer, minimum: 1, maximum: 200}
-          description: When omitted, the response is Issue[]. When set, the response is a page object and limit is capped at 200.
+          description: When omitted, the response is Issue[]. When set, the response is a page object with embedded stats (same context as the list), filtered and ordered in SQL-backed repository queries, and limit is capped at 200.
         - name: offset
           in: query
           required: false
@@ -3611,7 +3611,7 @@ paths:
           in: query
           required: false
           schema: {type: string}
-          description: Derived run filter (all, active, failedstep, queued, paused, waiting, succeeded, failed, cancelled) in paginated mode.
+          description: Derived run filter (all, active, failedstep, queued, paused, waiting, succeeded, failed, cancelled, approval) in paginated mode.
         - name: responsible
           in: query
           required: false
@@ -6159,7 +6159,7 @@ components:
             $ref: "#/components/schemas/Task"
         runs:
           type: array
-          description: Compact run snapshots referenced by the page issues only.
+          description: Compact run headers referenced by the page issues only; node summaries are attached only to the latest lane runs.
           items:
             $ref: "#/components/schemas/Run"
         related:
@@ -6167,6 +6167,9 @@ components:
           description: Parent, dependency and child issues needed to render the page.
           items:
             $ref: "#/components/schemas/Issue"
+        stats:
+          $ref: "#/components/schemas/IssueStats"
+          description: Requirement statistics computed from the same list context as the page.
         total:
           type: integer
         offset:

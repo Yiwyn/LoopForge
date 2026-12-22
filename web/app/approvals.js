@@ -775,7 +775,14 @@ function approvalItems(){
   });
 }
 // /api/bootstrap 不带 runs，首屏单独拉一次，否则徽标要等进了「待我确认」才出现。
-async function preloadApprovalBadge(){try{const runs=await api('/api/runs',{silent:true});if(Array.isArray(runs)){state.data.runs=runs;updateApprovalBadge()}}catch{}}
+async function preloadApprovalBadge(){
+  const projectId=state.projectFilter||'';
+  try{
+    const stats=await api('/api/run-stats'+(projectId?'?projectId='+encodeURIComponent(projectId):''),{silent:true});
+    if(stats&&typeof stats.pendingApprovals==='number'){state.approvalBadgeStats={...stats,projectId};updateApprovalBadge();return}
+  }catch{}
+  try{const runs=await api('/api/runs',{silent:true});if(Array.isArray(runs)){state.data.runs=runs;updateApprovalBadge()}}catch{}
+}
 async function cancelRunFlow(runId){
   if(!await afConfirm({title:'取消流程确认',message:'确定取消该流程？取消后将不再出现在待我确认列表，对应需求可重新派发。',confirmText:'确认取消',isDanger:true}))return;
   try{await api(`/api/runs/${encodeURIComponent(runId)}/cancel`,{method:'POST'});toast('流程已取消','ok');await renderApprovals()}catch(e){toast(e.message,'err')}
@@ -952,10 +959,28 @@ function bindApprovalMoreMenus(host){
   document.addEventListener('scroll',e=>{if(!(e.target instanceof Element&&e.target.closest('.ap-more-menu')))closeApprovalMoreMenus()},true);
 }
 async function renderApprovals(background=false){
-  if(!background){try{const ticket=issueSnapshotTicket(),[runs,tasks,issues]=await Promise.all([api('/api/runs'),api('/api/tasks'),api('/api/issues')]);applyIssueSnapshot(ticket,{runs,tasks,issues})}catch(e){toast(e.message,'err')}}
+  if(!background){
+    state.approvalBadgeStats=null;
+    try{
+      const ticket=issueSnapshotTicket(),projectId=state.projectFilter||'';
+      const params=[];if(projectId)params.push('projectId='+encodeURIComponent(projectId));
+      params.push('limit=200','offset=0','filter=approval');
+      const payload=await api('/api/runs?'+params.join('&'));
+      if(payload&&!Array.isArray(payload)&&Array.isArray(payload.items)&&Number(payload.total||0)<=payload.items.length){
+        applyIssueSnapshot(ticket,{
+          runs:payload.items,
+          tasks:Array.isArray(payload.tasks)?payload.tasks:[],
+          issues:Array.isArray(payload.issues)?payload.issues:[],
+        });
+      }else{
+        const [runs,tasks,issues]=await Promise.all([api('/api/runs'),api('/api/tasks'),api('/api/issues')]);
+        applyIssueSnapshot(ticket,{runs,tasks,issues});
+      }
+    }catch(e){toast(e.message,'err')}
+  }
   const items=(await Promise.all(approvalItems().map(async summary=>{
     const cached=cachedRun(summary.id);
-    if(cached?.workflowSnapshot?.id && (cached.artifacts?.length||0)===(summary.artifactCount||0) &&
+    if(cached?.workflowSnapshot?.id && cached.workflowSnapshot.nodes?.length && (cached.artifacts?.length||0)===(summary.artifactCount||0) &&
       (!summary.artifactCount || cached.updatedAt===summary.updatedAt)){
       return {...cached,...summary,workflowSnapshot:cached.workflowSnapshot,artifacts:cached.artifacts};
     }

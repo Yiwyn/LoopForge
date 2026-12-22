@@ -14,7 +14,9 @@ const pageRoute = (call) => {
   if (!query.has('limit')) return [issue];
   const offset = Number(query.get('offset') || 0);
   const items = offset === 0 ? [issue] : [];
-  return { items, tasks: [], runs: [], related: [], total: 1, offset, limit: 20, hasMore: false };
+  const stats = { projectId: project, requirements: 1, active: 0, attention: 0, closed: 0,
+    pendingMrs: 0, runs: 0, pendingApprovals: 1 };
+  return { items, tasks: [], runs: [], related: [], stats, total: 1, offset, limit: 20, hasMore: false };
 };
 const statsRoute = (call) => {
   const query = new URLSearchParams(call.search);
@@ -36,11 +38,10 @@ test('requirement refresh loads only the active project page and its stats', asy
   await app.evaluate('refreshIssues()');
   await settle(4);
   assert.deepEqual(listCalls(app, start).sort(), [
-    '/api/issue-stats?projectId=project-1',
     '/api/issues?projectId=project-1&limit=20&offset=0',
   ]);
   assert.equal(app.evaluate('state.issueListPage.active'), true);
-  assert.equal(app.evaluate('state.issueStats.pendingApprovals'), 0);
+  assert.equal(app.evaluate('state.issueStats.pendingApprovals'), 1);
 
   // Aggregating views (project cards, command palette) still request the full
   // snapshot explicitly.
@@ -71,14 +72,16 @@ test('switching projects refetches the requirement page and stats for the new pr
   await settle(8);
   assert.equal(app.evaluate('state.projectFilter'), 'project-2');
   assert.deepEqual(listCalls(app, start).sort(), [
-    '/api/issue-stats?projectId=project-2',
     '/api/issues?projectId=project-2&limit=20&offset=0',
   ]);
 });
 test('the requirement page renders server-paged rows, stats, paging and lazy detail', async (t) => {
   const project = { id: 'project-1', name: 'Atlas', key: 'ATL', ownerId: 1, members: [{ userId: 1, role: 'owner' }] };
   const issue = { id: 'issue-1', projectId: 'project-1', number: 7, kind: 'requirement', title: 'Paged requirement',
-    status: 'in_progress', priority: 'high', workflowId: 'flow-1', source: 'local', updatedAt: '2026-10-21T10:00:00Z' };
+    status: 'in_progress', priority: 'high', workflowId: 'flow-1', source: 'local', updatedAt: '2026-10-21T10:00:00Z',
+    summary: { health: 'active', stageKey: 'active', stageLabel: 'Server Stage', stageHint: 'computed by API',
+      needsMe: false, needsConfirm: false, conversation: false, failed: false, statusBucket: 'in_progress', healthRank: 1,
+      pendingMrs: 0, progress: { done: 2, total: 4, pct: 50 }, latestTaskId: 'task-1', latestRunId: 'run-1' } };
   const run = { id: 'run-1', workflowId: 'flow-1', workflowSnapshot: { id: 'flow-1', name: 'Delivery Flow' },
     status: 'running', executionContext: { projectId: 'project-1', issueId: 'issue-1' },
     nodes: { 'node-1': { nodeId: 'node-1', status: 'running' } }, createdAt: '2026-10-21T10:00:00Z' };
@@ -94,7 +97,10 @@ test('the requirement page renders server-paged rows, stats, paging and lazy det
       if (!query.has('limit')) return [issue];
       const offset = Number(query.get('offset') || 0);
       return { items: offset === 0 ? [issue] : [], tasks: offset === 0 ? [task] : [],
-        runs: offset === 0 ? [run] : [], related: [], total: 41, offset, limit: 20, hasMore: offset === 0 };
+        runs: offset === 0 ? [run] : [], related: [],
+        stats: { projectId: 'project-1', requirements: 41, active: 3, attention: 2,
+          closed: 5, pendingMrs: 4, runs: 9, pendingApprovals: 1 },
+        total: 41, offset, limit: 20, hasMore: offset === 0 };
     } },
     { path: '/api/issue-stats', body: { projectId: 'project-1', requirements: 41, active: 3, attention: 2,
       closed: 5, pendingMrs: 4, runs: 9, pendingApprovals: 1 } },
@@ -112,7 +118,8 @@ test('the requirement page renders server-paged rows, stats, paging and lazy det
   assert.match(doc.querySelector('#projectContextMetrics').textContent, /需要介入2/);
   assert.equal(doc.querySelector('#approvalNavBadge').textContent, '1');
   assert.match(doc.querySelector('#issueBoard').textContent, /Paged requirement/);
-  assert.match(doc.querySelector('#issueBoard .issue-stage-cell').textContent, /node-1|Delivery Flow|Implement/);
+  assert.match(doc.querySelector('#issueBoard .issue-stage-cell').textContent, /Server Stage/);
+  assert.match(doc.querySelector('#issueBoard .issue-progress-cell').textContent, /50%/);
   assert.match(doc.querySelector('#issueBoard .pager-meta').textContent, /第 1–1 条 \/ 共 41 条/);
 
   const beforePage = calls.length;
